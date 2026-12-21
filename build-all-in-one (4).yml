@@ -1,0 +1,2226 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Assemble project
+        run: |
+          mkdir -p app/src/main/java/com/partygames app/src/main/assets
+          cat > app/src/main/java/com/partygames/Server.java <<'E1'
+          package com.partygames;
+
+          import android.content.res.AssetManager;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+          import org.json.*;
+
+          public class Server {
+            static class Room {
+              String code;
+              int nextPid = 1, evId = 0, v = 0;
+              long last;
+              List<JSONObject> events = new ArrayList<JSONObject>();
+              JSONArray players = new JSONArray();
+              Map<String, String> views = new HashMap<String, String>();
+              String all = "{}";
+            }
+
+            final AssetManager am;
+            final int port;
+            final Map<String, Room> rooms = new HashMap<String, Room>();
+            ServerSocket ss;
+            final ExecutorService pool = Executors.newCachedThreadPool();
+            volatile boolean run = true;
+
+            public Server(AssetManager am, int port) {
+              this.am = am;
+              this.port = port;
+            }
+
+            public void start() {
+              new Thread(new Runnable() {
+                public void run() {
+                  try {
+                    ss = new ServerSocket();
+                    ss.setReuseAddress(true);
+                    ss.bind(new InetSocketAddress(port));
+                    while (run) {
+                      final Socket s = ss.accept();
+                      pool.execute(new Runnable() {
+                        public void run() { handle(s); }
+                      });
+                    }
+                  } catch (Exception e) { }
+                }
+              }).start();
+            }
+
+            public int playerCount() {
+              synchronized (rooms) {
+                int n = 0;
+                for (Room r : rooms.values()) n += r.players.length();
+                return n;
+              }
+            }
+
+            public void stop() {
+              run = false;
+              try { if (ss != null) ss.close(); } catch (Exception e) { }
+              pool.shutdownNow();
+            }
+
+            static String readLine(InputStream in) throws IOException {
+              ByteArrayOutputStream b = new ByteArrayOutputStream();
+              int c;
+              while ((c = in.read()) != -1) {
+                if (c == '\n') break;
+                if (c != '\r') b.write(c);
+              }
+              if (c == -1 && b.size() == 0) return null;
+              return b.toString("UTF-8");
+            }
+
+            static Map<String, String> parseQ(String s) {
+              Map<String, String> m = new HashMap<String, String>();
+              for (String kv : s.split("&")) {
+                int i = kv.indexOf('=');
+                if (i > 0) {
+                  try { m.put(kv.substring(0, i), URLDecoder.decode(kv.substring(i + 1), "UTF-8")); } catch (Exception e) { }
+                }
+              }
+              return m;
+            }
+
+            byte[] asset(String n) throws IOException {
+              InputStream i = am.open(n);
+              ByteArrayOutputStream b = new ByteArrayOutputStream();
+              byte[] t = new byte[4096];
+              int r;
+              while ((r = i.read(t)) > 0) b.write(t, 0, r);
+              i.close();
+              return b.toByteArray();
+            }
+
+            void send(Socket s, int code, String type, byte[] data) throws IOException {
+              String head = "HTTP/1.1 " + code + (code == 200 ? " OK" : " Not Found")
+                  + "\r\nContent-Type: " + type
+                  + "\r\nContent-Length: " + data.length
+                  + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+              OutputStream o = s.getOutputStream();
+              o.write(head.getBytes("UTF-8"));
+              o.write(data);
+              o.flush();
+            }
+
+            void handle(Socket s) {
+              try {
+                s.setSoTimeout(10000);
+                InputStream in = new BufferedInputStream(s.getInputStream());
+                String line = readLine(in);
+                if (line == null) { s.close(); return; }
+                String[] p = line.split(" ");
+                if (p.length < 2) { s.close(); return; }
+                String target = p[1];
+                int len = 0;
+                String h;
+                while ((h = readLine(in)) != null && h.length() > 0) {
+                  if (h.toLowerCase().startsWith("content-length:")) len = Integer.parseInt(h.substring(15).trim());
+                }
+                byte[] body = new byte[len];
+                int r = 0;
+                while (r < len) {
+                  int n = in.read(body, r, len - r);
+                  if (n < 0) break;
+                  r += n;
+                }
+                String path = target, query = "";
+                int q = target.indexOf('?');
+                if (q >= 0) { path = target.substring(0, q); query = target.substring(q + 1); }
+                String html = "text/html; charset=utf-8";
+                if (path.equals("/") || path.equals("/play")) {
+                  send(s, 200, html, asset("play.html"));
+                } else if (path.equals("/tv") || path.equals("/t")) {
+                  send(s, 200, html, asset("tv.html"));
+                } else if (path.startsWith("/api/")) {
+                  String out;
+                  try { out = api(path, parseQ(query), new String(body, "UTF-8")); }
+                  catch (Exception e) { out = "{\"err\":\"bad\"}"; }
+                  send(s, 200, "application/json; charset=utf-8", out.getBytes("UTF-8"));
+                } else {
+                  send(s, 404, "text/plain", "not found".getBytes());
+                }
+                s.close();
+              } catch (Exception e) {
+                try { s.close(); } catch (Exception x) { }
+              }
+            }
+
+            boolean hasPlayer(Room rm, String pid) {
+              for (int i = 0; i < rm.players.length(); i++)
+                if (rm.players.optJSONObject(i).optString("pid").equals(pid)) return true;
+              return false;
+            }
+
+            void addEv(Room rm, String pid, String type, JSONObject data) throws Exception {
+              JSONObject e = new JSONObject();
+              e.put("i", ++rm.evId);
+              e.put("pid", pid);
+              e.put("type", type);
+              e.put("data", data == null ? new JSONObject() : data);
+              rm.events.add(e);
+              while (rm.events.size() > 300) rm.events.remove(0);
+            }
+
+            String api(String path, Map<String, String> q, String body) throws Exception {
+              synchronized (rooms) {
+                long now = System.currentTimeMillis();
+                if (path.equals("/api/create")) {
+                  Iterator<Room> it = rooms.values().iterator();
+                  while (it.hasNext()) if (now - it.next().last > 12 * 3600 * 1000L) it.remove();
+                  String c;
+                  Random rnd = new Random();
+                  do { c = String.valueOf(1000 + rnd.nextInt(9000)); } while (rooms.containsKey(c));
+                  Room nr = new Room();
+                  nr.code = c;
+                  nr.last = now;
+                  rooms.put(c, nr);
+                  return "{\"room\":\"" + c + "\"}";
+                }
+                JSONObject b = body.length() > 0 ? new JSONObject(body) : new JSONObject();
+                String code = q.containsKey("room") ? q.get("room") : b.optString("room", "");
+                Room rm = rooms.get(code);
+                if (rm == null) return "{\"err\":\"room\"}";
+                rm.last = now;
+
+                if (path.equals("/api/join")) {
+                  if (rm.players.length() >= 12) return "{\"err\":\"full\"}";
+                  String name = b.optString("name", "").trim();
+                  if (name.length() == 0) name = "بازیکن";
+                  if (name.length() > 16) name = name.substring(0, 16);
+                  String pid = "p" + (rm.nextPid++);
+                  JSONObject p = new JSONObject();
+                  p.put("pid", pid);
+                  p.put("name", name);
+                  rm.players.put(p);
+                  JSONObject d = new JSONObject();
+                  d.put("name", name);
+                  addEv(rm, pid, "join", d);
+                  return "{\"pid\":\"" + pid + "\"}";
+                }
+                if (path.equals("/api/p/act")) {
+                  String pid = b.optString("pid", "");
+                  if (!hasPlayer(rm, pid)) return "{\"err\":\"player\"}";
+                  addEv(rm, pid, b.optString("type", "btn"), b.optJSONObject("data"));
+                  return "{\"ok\":1}";
+                }
+                if (path.equals("/api/p/poll")) {
+                  String pid = q.containsKey("pid") ? q.get("pid") : "";
+                  if (!hasPlayer(rm, pid)) return "{\"err\":\"player\"}";
+                  String vw = rm.views.get(pid);
+                  if (vw == null) vw = rm.all;
+                  return "{\"v\":" + rm.v + ",\"view\":" + vw + "}";
+                }
+                if (path.equals("/api/tv/poll")) {
+                  int after = Integer.parseInt(q.containsKey("after") ? q.get("after") : "0");
+                  JSONArray ev = new JSONArray();
+                  for (JSONObject e : rm.events) if (e.getInt("i") > after) ev.put(e);
+                  JSONObject o = new JSONObject();
+                  o.put("events", ev);
+                  o.put("players", rm.players);
+                  return o.toString();
+                }
+                if (path.equals("/api/tv/set")) {
+                  rm.views.clear();
+                  JSONObject vs = b.optJSONObject("views");
+                  if (vs != null) {
+                    Iterator<String> k = vs.keys();
+                    while (k.hasNext()) {
+                      String pid = k.next();
+                      rm.views.put(pid, vs.getJSONObject(pid).toString());
+                    }
+                  }
+                  JSONObject a = b.optJSONObject("all");
+                  rm.all = a != null ? a.toString() : "{}";
+                  rm.v++;
+                  return "{\"ok\":1}";
+                }
+              }
+              return "{\"err\":\"path\"}";
+            }
+          }
+          E1
+          cat > app/src/main/java/com/partygames/MainActivity.java <<'E2'
+          package com.partygames;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.DialogInterface;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.net.Inet4Address;
+          import java.net.InetAddress;
+          import java.net.NetworkInterface;
+          import java.util.Collections;
+
+          public class MainActivity extends Activity {
+            Server server;
+            WebView web;
+            TextView info;
+            Handler handler = new Handler();
+
+            final Runnable tick = new Runnable() {
+              public void run() {
+                boolean joined = server != null && server.playerCount() > 0;
+                if (joined) {
+                  info.setVisibility(View.GONE);
+                } else {
+                  String t = addrText();
+                  if (!t.contentEquals(info.getText())) info.setText(t);
+                  info.setVisibility(View.VISIBLE);
+                }
+                handler.postDelayed(this, 1000);
+              }
+            };
+
+            int dp(int v) {
+              return (int) (v * getResources().getDisplayMetrics().density);
+            }
+
+            String addrText() {
+              String ip = localIp();
+              if (ip == null) {
+                return "اول به وای‌فای یا هات‌اسپات وصل شو، بعد برنامه را دوباره باز کن.";
+              }
+              return "نمایشگر (PS4 / تلویزیون):\nhttp://" + ip + ":8080/tv\n\nگوشی‌ها:\nhttp://" + ip + ":8080\n\n(برنامه را باز نگه دار)";
+            }
+
+            @Override
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              server = new Server(getAssets(), 8080);
+              server.start();
+
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+
+              info = new TextView(this);
+              info.setTextSize(16);
+              info.setPadding(24, 24, 24, 24);
+              info.setTextIsSelectable(true);
+              info.setText(addrText());
+
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.setWebViewClient(new WebViewClient());
+              web.postDelayed(new Runnable() {
+                public void run() { web.loadUrl("http://127.0.0.1:8080/"); }
+              }, 600);
+
+              root.addView(info);
+              root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+              FrameLayout frame = new FrameLayout(this);
+              frame.addView(root, new FrameLayout.LayoutParams(-1, -1));
+
+              Button gear = new Button(this);
+              gear.setText("⚙");
+              gear.setTextSize(18);
+              gear.setPadding(0, 0, 0, 0);
+              gear.setAlpha(0.6f);
+              gear.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { showSettings(); }
+              });
+              FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(44), dp(44));
+              lp.gravity = Gravity.TOP | Gravity.LEFT;
+              lp.setMargins(dp(4), dp(4), 0, 0);
+              frame.addView(gear, lp);
+
+              setContentView(frame);
+              handler.postDelayed(tick, 1000);
+            }
+
+            void showSettings() {
+              final String t = addrText();
+              new AlertDialog.Builder(this)
+                  .setTitle("تنظیمات و آدرس‌ها")
+                  .setMessage(t)
+                  .setPositiveButton("کپی", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                      ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                      cm.setPrimaryClip(ClipData.newPlainText("addr", t));
+                      Toast.makeText(MainActivity.this, "کپی شد", Toast.LENGTH_SHORT).show();
+                    }
+                  })
+                  .setNegativeButton("بستن", null)
+                  .show();
+            }
+
+            @Override
+            protected void onDestroy() {
+              super.onDestroy();
+              handler.removeCallbacks(tick);
+              if (server != null) server.stop();
+            }
+
+            static String localIp() {
+              try {
+                String any = null;
+                for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                  if (!n.isUp() || n.isLoopback()) continue;
+                  for (InetAddress a : Collections.list(n.getInetAddresses())) {
+                    if (a instanceof Inet4Address && a.isSiteLocalAddress()) {
+                      String nm = n.getName();
+                      if (nm.startsWith("wlan") || nm.startsWith("ap") || nm.startsWith("swlan")) return a.getHostAddress();
+                      if (any == null) any = a.getHostAddress();
+                    }
+                  }
+                }
+                return any;
+              } catch (Exception e) {
+                return null;
+              }
+            }
+          }
+          E2
+          cat > app/src/main/assets/tv.html <<'E3'
+          <!DOCTYPE html>
+          <html lang="fa" dir="rtl">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>بازی‌خانه</title>
+          <style>
+          body{margin:0;background:#12122b;color:#fff;font-family:Tahoma,Arial,sans-serif;text-align:center;padding:24px;font-size:28px;line-height:1.7}
+          h1{font-size:56px;margin:8px 0}
+          h2{font-size:38px;color:#ffd166;margin:8px 0}
+          h3{font-size:30px;color:#06d6a0;margin:14px 0 6px}
+          p{font-size:28px;margin:8px 0}
+          .box{background:#1f1f4d;border-radius:20px;padding:18px;margin:16px auto;max-width:900px}
+          .url{font-size:44px;color:#06d6a0;direction:ltr;display:inline-block}
+          .code{font-size:80px;color:#ffd166;letter-spacing:10px}
+          .chip,.pl{display:inline-block;background:#3a3a8c;border-radius:30px;padding:8px 22px;margin:6px;font-size:28px}
+          .pl.on{background:#06d6a0;color:#052a26}
+          .pl span{opacity:.8;font-size:22px;margin-right:12px}
+          .huge{font-size:100px;color:#ffd166;line-height:1.2;margin:10px 0}
+          .verse{font-size:42px;line-height:2}
+          .who{color:#06d6a0;font-size:34px}
+          .hint{opacity:.7;font-size:22px}
+          .stage{background:#181840;border:3px solid #3a3a8c;border-radius:26px;padding:16px;margin:8px 0;-webkit-box-shadow:0 6px 18px rgba(0,0,0,.5);box-shadow:0 6px 18px rgba(0,0,0,.5)}
+          .row{margin:10px 0}
+          button{font-family:inherit;font-size:26px;border:0;border-radius:16px;padding:12px 24px;margin:6px;background:#3a3a8c;color:#fff}
+          button.pri{background:#06d6a0;color:#052a26}
+          button.game{padding:10px 18px;font-size:24px}
+          button.game small{font-size:18px;opacity:.8;margin-right:8px}
+          button:disabled{opacity:.35}
+          .opt{display:inline-block;width:44%;margin:1.5%;padding:16px;border-radius:16px;font-size:32px;vertical-align:top}
+          .opt.no{opacity:.3}
+          .sq{display:inline-block;width:44%;height:110px;margin:1.5%;border-radius:20px;opacity:.35}
+          .sq.lit{opacity:1;border:6px solid #fff}
+          .c-r{background:#d9394a;color:#fff}.c-y{background:#f4b942;color:#3a2800}.c-g{background:#2fa66a;color:#fff}.c-b{background:#2f6fdb;color:#fff}.c-k{background:#222;color:#fff}
+          .cd{display:inline-block;padding:2px 12px;border-radius:8px;margin:3px;font-weight:bold;background:#f7f0df;color:#111;font-size:32px}
+          .cd.big{font-size:70px;padding:10px 40px;border-radius:20px}
+          .s-red{background:#f7f0df;color:#c42032}.s-blk{background:#f7f0df;color:#111}
+          table{margin:10px auto;border-collapse:collapse;font-size:28px}
+          th,td{border:1px solid #3a3a8c;padding:6px 16px}
+          td small{display:block;opacity:.6;font-size:20px}
+          .t4{width:100%;table-layout:fixed}
+          .t4 td{border:0;vertical-align:middle}
+          .seat{background:#1f1f4d;border-radius:16px;padding:8px;min-height:100px}
+          .seat.on{border:4px solid #06d6a0}
+          .bd{border-collapse:separate}
+          .bd td{border:0;padding:3px}
+          .mk{width:80px;height:80px;font-size:50px;background:#1f1f4d;border-radius:10px}
+          .cf{width:56px;height:56px;border-radius:50%;background:#0a1330;margin:auto}
+          .mean{font-size:28px;color:#cfd2ff}
+          .stage p{max-width:1000px;margin-left:auto;margin-right:auto;word-wrap:break-word}
+          .felt .chip{border:3px solid #fff}
+          .num{display:inline-block;direction:ltr;unicode-bidi:embed}
+          .tg{display:inline-block;margin:0 8px}
+          .tg.st{background:rgba(0,0,0,.4);border-radius:14px;padding:0 14px;color:#fff}
+          .felt .who{color:#ffd166}
+          .felt{background:#0b6b3a;background:-webkit-radial-gradient(center,#14a35c 0%,#0b6b3a 65%,#07492a 100%);background:radial-gradient(circle at center,#14a35c 0%,#0b6b3a 65%,#07492a 100%);border:10px solid #7a4a1e;border-radius:44px;padding:16px;margin:10px 0;-webkit-box-shadow:inset 0 0 50px rgba(0,0,0,.55),0 8px 20px rgba(0,0,0,.6);box-shadow:inset 0 0 50px rgba(0,0,0,.55),0 8px 20px rgba(0,0,0,.6)}
+          .felt .seat{background:rgba(0,0,0,.28);min-height:150px}
+          .felt .t4 td{padding:4px}
+          .pblk{display:inline-block;vertical-align:top;margin:8px;background:rgba(0,0,0,.28);border-radius:18px;padding:8px 14px;border:4px solid transparent}
+          .pblk.on{border-color:#ffd166}
+          .pcd{display:inline-block;position:relative;width:76px;height:108px;margin:4px;border-radius:10px;background:#fff;color:#111;vertical-align:middle;direction:ltr;font-family:Arial,sans-serif;-webkit-box-shadow:0 3px 8px rgba(0,0,0,.55);box-shadow:0 3px 8px rgba(0,0,0,.55)}
+          .pcd.red{color:#c42032}
+          .pcd i{position:absolute;top:5px;left:8px;font-style:normal;font-size:26px;font-weight:bold;line-height:1}
+          .pcd u{position:absolute;top:31px;left:8px;text-decoration:none;font-size:22px;line-height:1}
+          .pcd b{position:absolute;left:0;right:0;top:36px;text-align:center;font-size:52px;line-height:1.2;font-weight:normal}
+          .pcd em{position:absolute;bottom:5px;right:8px;font-style:normal;font-size:26px;font-weight:bold;line-height:1;-webkit-transform:rotate(180deg);transform:rotate(180deg)}
+          .pcd.back{border:4px solid #fff;background:#3a3a8c;background:-webkit-repeating-linear-gradient(45deg,#3a3a8c,#3a3a8c 7px,#2a2a6c 7px,#2a2a6c 14px);background:repeating-linear-gradient(45deg,#3a3a8c,#3a3a8c 7px,#2a2a6c 7px,#2a2a6c 14px)}
+          .ucd{display:inline-block;position:relative;width:104px;height:152px;margin:6px;border-radius:14px;border:5px solid #fff;color:#fff;font-weight:bold;vertical-align:middle;overflow:hidden;-webkit-box-shadow:0 4px 10px rgba(0,0,0,.6);box-shadow:0 4px 10px rgba(0,0,0,.6)}
+          .ucd i{position:absolute;top:4px;left:8px;font-style:normal;font-size:22px;line-height:1.2}
+          .ucd em{position:absolute;bottom:4px;right:8px;font-style:normal;font-size:22px;line-height:1.2}
+          .ucd .ov{position:absolute;left:12px;right:12px;top:26px;bottom:26px;background:#fff;border-radius:50%;-webkit-transform:rotate(-25deg);transform:rotate(-25deg)}
+          .ucd b{position:absolute;left:0;right:0;top:42px;text-align:center;font-size:56px;line-height:1.1}
+          .ucd.sm b{font-size:28px;top:60px}
+          .ucd.c-r{background:#d9394a}.ucd.c-r b{color:#d9394a}
+          .ucd.c-y{background:#f4b942}.ucd.c-y b{color:#d89a1c}.ucd.c-y i,.ucd.c-y em{color:#3a2800}
+          .ucd.c-g{background:#2fa66a}.ucd.c-g b{color:#2fa66a}
+          .ucd.c-b{background:#2f6fdb}.ucd.c-b b{color:#2f6fdb}
+          .ucd.c-k{background:#222}.ucd.c-k b{color:#fff}
+          .ucd.c-k .ov{background:#d9394a;background:-webkit-linear-gradient(left,#d9394a 25%,#f4b942 25%,#f4b942 50%,#2fa66a 50%,#2fa66a 75%,#2f6fdb 75%);background:linear-gradient(90deg,#d9394a 25%,#f4b942 25%,#f4b942 50%,#2fa66a 50%,#2fa66a 75%,#2f6fdb 75%)}
+          .ucd.back{background:#222}.ucd.back .ov{background:#d9394a}.ucd.back b{color:#fff;font-size:34px;top:56px}
+          .mb{display:inline-block;width:26px;height:38px;border-radius:5px;border:2px solid #fff;margin:2px -6px 2px 2px;background:#3a3a8c}
+          .trump{display:inline-block;width:64px;height:64px;line-height:64px;border-radius:50%;background:#fff;color:#111;font-size:44px;font-weight:bold;vertical-align:middle}
+          .trump.red{color:#c42032}
+          </style>
+          </head>
+          <body>
+          <div id="app"><h1>در حال اتصال...</h1></div>
+          <script>
+          (function(){
+          if(!Object.assign)Object.assign=function(t){for(var i=1;i<arguments.length;i++){var s=arguments[i];if(s)for(var k in s)if(Object.prototype.hasOwnProperty.call(s,k))t[k]=s[k]}return t};
+          if(!Object.values)Object.values=function(o){return Object.keys(o).map(function(k){return o[k]})};
+          if(!Array.from)Array.from=function(a,f){var n=a.length||0,r=[];for(var i=0;i<n;i++)r.push(f?f(a[i],i):a[i]);return r};
+          if(!Array.prototype.fill)Array.prototype.fill=function(v){for(var i=0;i<this.length;i++)this[i]=v;return this};
+          if(!Array.prototype.includes)Array.prototype.includes=function(x){return this.indexOf(x)>=0};
+          if(!Array.prototype.find)Array.prototype.find=function(f){for(var i=0;i<this.length;i++)if(f(this[i],i,this))return this[i]};
+          if(!String.prototype.includes)String.prototype.includes=function(s){return this.indexOf(s)>=0};
+          if(!String.prototype.padStart)String.prototype.padStart=function(n,c){var s=String(this);c=c||' ';while(s.length<n)s=c+s;return s};
+          })();
+          "use strict";
+          var __spreadArray = (this && this.__spreadArray) || function (to, from, pack) {
+              if (pack || arguments.length === 2) for (var i = 0, l = from.length, ar; i < l; i++) {
+                  if (ar || !(i in from)) {
+                      if (!ar) ar = Array.prototype.slice.call(from, 0, i);
+                      ar[i] = from[i];
+                  }
+              }
+              return to.concat(ar || Array.prototype.slice.call(from));
+          };
+          /* موتور بازی روی صفحه‌ی تلویزیون (PS4)؛ ارتباط با گوشی‌ها از راه سرور داخل برنامه */
+          var esc = function (s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); };
+          var wrapT = function (s, n) { var w = String(s).split(' '); var l = ''; var o = []; w.forEach(function (x) { if (l && (l + ' ' + x).length > n) {
+              o.push(l);
+              l = x;
+          }
+          else
+              l = l ? l + ' ' + x : x; }); if (l)
+              o.push(l); return o.map(esc).join('<br>'); };
+          var pick = function (a) { return a[Math.random() * a.length | 0]; };
+          var shuffle = function (a) { a = a.slice(); for (var i = a.length - 1; i > 0; i--) {
+              var j = Math.random() * (i + 1) | 0;
+              var t = a[i];
+              a[i] = a[j];
+              a[j] = t;
+          } return a; };
+          var num = function (s) { return parseFloat(String(s).replace(/[۰-۹]/g, function (d) { return '۰۱۲۳۴۵۶۷۸۹'.indexOf(d); }).replace(/[٠-٩]/g, function (d) { return '٠١٢٣٤٥٦٧٨٩'.indexOf(d); })); };
+          var players = {}, V = {};
+          var room = null, after = 0, onAct = null, scene = 'lobby', gen = 0, curTV = null, pushT = null, viewN = 0;
+          var ids = function () { return Object.keys(players); };
+          var nm = function (i) { return players[i] ? esc(players[i].name) : '؟'; };
+          var hostId = function () { return ids()[0]; };
+          var N = function (x) { return '<span class="num">' + x + '</span>'; };
+          var later = function (f, ms) { var g = gen; return setTimeout(function () { if (g === gen)
+              f(); }, ms); };
+          var every = function (f, ms) { var g = gen; var t = setInterval(function () { if (g !== gen)
+              clearInterval(t);
+          else
+              f(); }, ms); return t; };
+          function begin() { gen++; onAct = null; scene = 'game'; }
+          function X(m, u, b, cb) {
+              var x = new XMLHttpRequest();
+              x.open(m, u, true);
+              x.onreadystatechange = function () { if (x.readyState === 4) {
+                  var r = null;
+                  try {
+                      r = JSON.parse(x.responseText);
+                  }
+                  catch (e) { }
+                  if (cb)
+                      cb(r);
+              } };
+              x.send(b ? JSON.stringify(b) : null);
+          }
+          var strip = function (h) { return String(h).replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').replace(/^ | $/g, ''); };
+          function parseCtl(html) {
+              var out = [];
+              var re = /<h3>([\s\S]*?)<\/h3>|<button([^>]*)data-a="([^"]+)"([^>]*)>([\s\S]*?)<\/button>/g;
+              var m;
+              while ((m = re.exec(html))) {
+                  if (m[1] !== undefined) {
+                      out.push({ h: strip(m[1]) });
+                      continue;
+                  }
+                  var at = (m[2] || '') + (m[4] || '');
+                  if (/disabled/.test(at))
+                      continue;
+                  var b = /<b>([\s\S]*?)<\/b>/.exec(m[5]);
+                  out.push({ id: '!' + m[3], label: strip(b ? b[1] : m[5]), cls: /pri/.test(at) ? 'pri' : '' });
+              }
+              return out;
+          }
+          function schedulePush() { if (pushT)
+              return; pushT = setTimeout(function () { pushT = null; flush(); }, 40); }
+          function flush() {
+              if (room === null)
+                  return;
+              var h = hostId(), v = {};
+              ids().forEach(function (i) {
+                  var s = V[i];
+                  if (!s)
+                      return;
+                  var o = { title: s.title || '', text: s.text || '', buttons: (s.buttons || []).slice(), input: s.input || null, cards: s.cards || null, cols: s.cols || 0, keep: !!s.keep, n: s.n };
+                  if (i === h && curTV && curTV.ctl.length && !s.keep) {
+                      o.buttons = o.buttons.concat([{ h: 'کنترل میزبان' }], curTV.ctl);
+                      o.n = s.n + '|' + curTV.ctl.map(function (c) { return c.id || c.h; }).join(',');
+                  }
+                  v[i] = o;
+              });
+              X('POST', '/api/tv/set', { room: room, views: v, all: { title: 'منتظر باش…', text: '', buttons: [], n: 0 } });
+          }
+          function sendTo(id, spec) { if (!players[id])
+              return; spec.n = ++viewN; V[id] = spec; schedulePush(); }
+          function sendAll(spec) { ids().forEach(function (i) { return sendTo(i, Object.assign({}, spec)); }); }
+          function tv(html, acts) {
+              acts = acts || {};
+              curTV = { html: html, acts: acts, ctl: parseCtl(html) };
+              var app = document.getElementById('app');
+              app.innerHTML = html;
+              var bs = app.getElementsByTagName('button');
+              for (var i = 0; i < bs.length; i++) {
+                  var a = bs[i].getAttribute('data-a');
+                  if (a)
+                      bs[i].onclick = (function (k) { return function () { if (acts[k])
+                          acts[k](); }; })(a);
+              }
+              schedulePush();
+          }
+          function page(title, body, acts, btns) {
+              tv('<div class="stage"><h2>' + title + '</h2>' + body + '<div class="row">' + (btns || '') + '<button data-a="back">لابی</button></div></div>', Object.assign({ back: lobby }, acts || {}));
+          }
+          var board = function () { return '<div>' + ids().map(function (i) { return '<div class="pl"><b>' + nm(i) + '</b><span>' + players[i].score + ' امتیاز</span></div>'; }).join('') + '</div>'; };
+          function finish(title, again) {
+              sendAll({ title: 'بازی تمام شد', text: 'امتیازها روی صفحه‌ی میز است.' });
+              page(title, '<p>امتیازها:</p>' + board(), { again: again }, '<button class="pri" data-a="again">دوباره</button>');
+          }
+          /* ---------- لابی ---------- */
+          function lobby() {
+              gen++;
+              onAct = null;
+              scene = 'lobby';
+              sendAll({ title: 'در لابی', text: 'منتظر انتخاب بازی…' });
+              var h = hostId();
+              if (h)
+                  sendTo(h, { title: 'بازی را انتخاب کن', text: 'همه‌ی بازی‌ها پایین هست. تو هم بازیکن هستی.' });
+              renderLobby();
+          }
+          function renderLobby() {
+              var n = ids().length, acts = {};
+              GAMES.forEach(function (g) { acts['g_' + g.id] = function () { if (ids().length >= g.min)
+                  g.start(); }; });
+              var cats = [];
+              GAMES.forEach(function (g) { if (cats.indexOf(g.cat) < 0)
+                  cats.push(g.cat); });
+              var secs = cats.map(function (c) { return '<h3>' + c + '</h3><div>' + GAMES.filter(function (g) { return g.cat === c; }).map(function (g) { return '<button class="game" data-a="g_' + g.id + '"' + (n < g.min ? ' disabled' : '') + '><b>' + g.name + '</b><small> ' + g.min + ' نفر</small></button>'; }).join('') + '</div>'; }).join('');
+              tv('<h1>بازی‌خانه</h1><div class="box">برای ورود با گوشی برو به<br><b class="url">' + location.host + '</b><br>کد اتاق: <b class="code">' + room + '</b></div><h2>بازیکن‌ها (' + n + ')</h2><div>' + (ids().map(function (i, k) { return '<span class="chip">' + nm(i) + (k === 0 ? ' (میزبان)' : '') + '</span>'; }).join('') || '<p>منتظر بازیکن…</p>') + '</div><p class="hint">میزبان بازی را از روی گوشی خودش انتخاب می‌کند.</p>' + secs, acts);
+          }
+          function syncPlayers(list) {
+              var changed = false;
+              var seen = {};
+              list.forEach(function (p) { seen[p.pid] = 1; if (!players[p.pid]) {
+                  players[p.pid] = { name: p.name, score: 0 };
+                  changed = true;
+              } });
+              ids().forEach(function (i) { if (!seen[i]) {
+                  delete players[i];
+                  delete V[i];
+                  changed = true;
+              } });
+              if (changed && scene === 'lobby')
+                  lobby();
+          }
+          function dispatch(e) {
+              var v = e.data && e.data.v;
+              if (v === undefined || !players[e.pid])
+                  return;
+              if (typeof v === 'string' && v.charAt(0) === '!') {
+                  var k = v.substr(1);
+                  if (e.pid === hostId() && curTV && Object.prototype.hasOwnProperty.call(curTV.acts, k))
+                      curTV.acts[k]();
+                  return;
+              }
+              if (onAct)
+                  onAct(e.pid, String(v));
+          }
+          function poll() {
+              X('GET', '/api/tv/poll?room=' + room + '&after=' + after, null, function (r) {
+                  if (r && r.err === 'room') {
+                      location.reload();
+                      return;
+                  }
+                  if (r && r.players) {
+                      syncPlayers(r.players);
+                      r.events.forEach(function (e) { after = e.i; if (e.type !== 'join')
+                          dispatch(e); });
+                  }
+                  setTimeout(poll, 350);
+              });
+          }
+          function startEngine() {
+              X('POST', '/api/create', null, function (r) {
+                  if (!r || !r.room) {
+                      document.getElementById('app').innerHTML = '<h1>خطا در ساخت اتاق</h1><p>صفحه را دوباره باز کن</p>';
+                      return;
+                  }
+                  room = r.room;
+                  lobby();
+                  poll();
+              });
+          }
+          /* ---------- ابزار مشترک بازی‌ها ---------- */
+          var COL = ['c-r', 'c-y', 'c-g', 'c-b'];
+          // از همه‌ی بازیکن‌ها یک پاسخ می‌گیرد؛ وقتی همه جواب دادند cb صدا زده می‌شود. خروجی: تابع پایان زودهنگام.
+          function collect(spec, cb) {
+              var a = {}, cur = ids();
+              var done = false;
+              var fin = function () { if (done)
+                  return; done = true; onAct = null; cb(a, cur); };
+              cur.forEach(function (i) { return sendTo(i, typeof spec === 'function' ? spec(i, cur) : spec); });
+              onAct = function (i, v) {
+                  if (done || a[i] !== undefined || !cur.includes(i))
+                      return;
+                  a[i] = v;
+                  sendTo(i, { title: 'ثبت شد ✓', text: 'منتظر بقیه…' });
+                  if (cur.every(function (x) { return a[x] !== undefined || !players[x]; }))
+                      fin();
+              };
+              return fin;
+          }
+          var norm = function (s) { return String(s || '').replace(/[\s\u200c]/g, '').replace(/[ىي]/g, 'ی').replace(/ك/g, 'ک'); };
+          /* ---------- فال حافظ ---------- */
+          var FAL = [
+              ['الا یا ایها الساقی ادر کأساً و ناولها\nکه عشق آسان نمود اول ولی افتاد مشکل‌ها', 'ای ساقی، جام شراب را بگردان و به ما بده؛ چون عشق در آغاز آسان به نظر می‌رسید، اما بعد مشکلات پیش آمد.', 'کار در آغاز آسان به نظر می‌رسد، ولی با صبر و پشتکار از دشواری‌ها می‌گذری.'],
+              ['یوسف گم‌گشته باز آید به کنعان غم مخور\nکلبه‌ی احزان شود روزی گلستان غم مخور', 'یوسفی که گم شده بود دوباره به کنعان برمی‌گردد، غصه نخور؛ خانه‌ی اندوه روزی گلستان می‌شود، غصه نخور.', 'گمشده‌ای برمی‌گردد و روزهای سخت جایش را به روزهای خوش می‌دهد.'],
+              ['سال‌ها دل طلب جام جم از ما می‌کرد\nوان‌چه خود داشت ز بیگانه تمنا می‌کرد', 'سال‌ها دل از ما جام جم، که نماد حقیقت و آگاهی است، می‌خواست؛ در حالی که آنچه را خودش داشت از بیگانه‌ها می‌خواست.', 'آنچه دنبالش هستی نزدیک‌تر از چیزی است که فکر می‌کنی؛ به خودت اعتماد کن.'],
+              ['هر آن‌کو خاطر مجموع و یار نازنین دارد\nسعادت همدم او گشت و دولت هم‌نشین دارد', 'هر کس دلی آسوده و یاری مهربان و عزیز دارد، خوشبختی همراه اوست و اقبال و ثروت هم‌نشینش است.', 'آرامش و خوش‌اقبالی در راه است؛ دل‌جمع باش.'],
+              ['ساقیا آمدن عید مبارک بادت\nوان مواعید که کردی مرواد از یادت', 'ای ساقی، رسیدن عید بر تو مبارک باشد؛ و وعده‌هایی که دادی از یادت نرود.', 'خبر خوش و دیداری دوباره در راه است.'],
+              ['دل می‌رود ز دستم صاحب‌دلان خدا را\nدردا که راز پنهان خواهد شد آشکارا', 'دلم از دستم می‌رود، ای اهل دل به خاطر خدا کمک کنید؛ افسوس که رازِ پنهانم آشکار خواهد شد.', 'رازی آشکار می‌شود؛ در گفتن حرف‌هایت دقت کن.'],
+              ['در دیر مغان آمد یارم قدحی در دست\nمست از می و میخواران از نرگس مستش مست', 'یارم با جامی در دست به میخانه آمد؛ خودش مست شراب بود و میخواران هم از چشم مست او مست شدند.', 'شادی و دوستی در پیش داری؛ از جمع دوستانه لذت ببر.'],
+              ['به می سجاده رنگین کن گرت پیر مغان گوید\nکه سالک بی‌خبر نبود ز راه و رسم منزل‌ها', 'اگر پیر میخانه، همان راهنمای دانا، گفت، سجاده‌ات را با شراب رنگین کن؛ چون رهرو از آداب و رسم منزل‌ها بی‌خبر نیست. یعنی به راهنمای آگاه اعتماد کن.', 'به حرف آدم باتجربه گوش کن؛ راهنمایی‌اش به کارت می‌آید.'],
+              ['اگر آن ترک شیرازی به دست آرد دل ما را\nبه خال هندویش بخشم سمرقند و بخارا را', 'اگر آن زیباروی شیرازی دل ما را به دست بگیرد، به خاطر خال سیاهِ روی او سمرقند و بخارا را می‌بخشم.', 'چیزی که دوستش داری از هر مال و ثروتی باارزش‌تر است؛ قدرش را بدان.'],
+              ['روزه یک‌سو شد و عید آمد و دل‌ها برخاست\nمی ز خم‌خانه به جوش آمد و می‌باید خواست', 'ماه روزه تمام شد و عید آمد و دل‌ها شاد شد؛ شراب در خمخانه به جوش آمده و باید آن را خواست. یعنی وقت شادی است.', 'دوران انتظار تمام شده و وقت شادی و اقدام است.'],
+              ['دوش دیدم که ملایک در میخانه زدند\nگل آدم بسرشتند و به پیمانه زدند', 'دیشب دیدم فرشتگان در میخانه را زدند؛ گِل آدم را خمیر کردند و در پیمانه ریختند. یعنی آفرینش انسان با شراب عشق آمیخته شد.', 'لطف و بخشش ناگهانی نصیبت می‌شود.'],
+              ['حال دل با تو گفتنم هوس است\nخبر دل شنفتنم هوس است', 'دلم می‌خواهد حال دلم را به تو بگویم و خبر دلت را از تو بشنوم.', 'حرف زدن با کسی که دوستش داری سبکت می‌کند؛ دلت را باز کن.']
+          ];
+          function gFal() {
+              begin();
+              var last = null;
+              var ask = function (id) { return sendTo(id, { title: 'نیت کن 🤲', text: 'یک آرزو یا سؤال را در دلت بگذار و بعد دکمه را بزن.', buttons: [{ id: 'go', label: 'فال بگیر', cls: 'pri' }] }); };
+              var screen = function () { return page('فال حافظ', last ? "<p class=\"who\">".concat(esc(last.name), "</p><p class=\"verse\">").concat(esc(last.f[0]).replace(/\n/g, '<br>'), "</p><p class=\"mean\">").concat(wrapT('معنی: ' + last.f[1], 55), "</p><p>").concat(wrapT('تعبیر: ' + last.f[2], 55), "</p>") : '<p class="huge">فال</p><p>هر بازیکن نیت می‌کند و روی گوشی‌اش فال می‌گیرد.</p>'); };
+              onAct = function (id) {
+                  if (!players[id])
+                      return;
+                  var f = pick(FAL);
+                  last = { name: players[id].name, f: f };
+                  sendTo(id, { title: 'فال تو', text: f[0] + '\n\nمعنی: ' + f[1] + '\n\nتعبیر: ' + f[2], buttons: [{ id: 'go', label: 'فال دیگر' }] });
+                  screen();
+              };
+              ids().forEach(ask);
+              screen();
+          }
+          /* ---------- اسم و فامیل ---------- */
+          var ECATS = ['اسم', 'فامیل', 'شهر', 'کشور', 'حیوان', 'غذا'];
+          var LET = 'ابپتجچخدرزسشفکگلمنهی'.split('');
+          function gEsm() {
+              begin();
+              var letter = pick(LET), ans = {}, idx = {};
+              ids().forEach(function (i) { ans[i] = []; idx[i] = 0; });
+              var done = function (i) { return idx[i] >= ECATS.length; };
+              var ask = function (i) { return done(i) ? sendTo(i, { title: 'همه را نوشتی ✓', text: 'منتظر بقیه…' }) : sendTo(i, { title: "".concat(ECATS[idx[i]], " \u0628\u0627 \u00AB").concat(letter, "\u00BB"), text: "\u0645\u0648\u0631\u062F ".concat(idx[i] + 1, " \u0627\u0632 ").concat(ECATS.length), input: { ph: 'بنویس…', btn: 'بعدی' } }); };
+              var screen = function () { return page('اسم و فامیل', "<p class=\"huge\">".concat(letter, "</p><div class=\"players\" style=\"justify-content:center\">").concat(Object.keys(ans).filter(function (i) { return players[i]; }).map(function (i) { return "<div class=\"pl\"><b>".concat(nm(i), "</b><span>").concat(done(i) ? 'تمام شد ✓' : idx[i] + '/' + ECATS.length, "</span></div>"); }).join(''), "</div>"), { res: results }, '<button class="pri" data-a="res">نمایش نتایج</button>'); };
+              function results() {
+                  onAct = null;
+                  var cur = Object.keys(ans).filter(function (i) { return players[i]; });
+                  var ok = function (s) { var n = norm(s); return n.length > 1 && n[0] === letter; };
+                  var pts = {}, cells = {};
+                  cur.forEach(function (i) { pts[i] = 0; cells[i] = []; });
+                  ECATS.forEach(function (c, k) {
+                      var cnt = {};
+                      cur.forEach(function (i) { var a = ans[i][k]; if (ok(a))
+                          cnt[norm(a)] = (cnt[norm(a)] || 0) + 1; });
+                      cur.forEach(function (i) { var a = ans[i][k] || ''; var p = 0; if (ok(a))
+                          p = cnt[norm(a)] === 1 ? 10 : 5; pts[i] += p; cells[i].push([a, p]); });
+                  });
+                  cur.forEach(function (i) { players[i].score += pts[i]; sendTo(i, { title: pts[i] + ' امتیاز گرفتی', text: 'نتیجه‌ها روی صفحه‌ی میز است.' }); });
+                  page("\u0646\u062A\u0627\u06CC\u062C \u00AB".concat(letter, "\u00BB"), "<table><tr><th>\u0628\u0627\u0632\u06CC\u06A9\u0646</th>".concat(ECATS.map(function (c) { return "<th>".concat(c, "</th>"); }).join(''), "<th>\u062C\u0645\u0639</th></tr>").concat(cur.map(function (i) { return "<tr><th>".concat(nm(i), "</th>").concat(cells[i].map(function (_a) {
+                      var a = _a[0], p = _a[1];
+                      return "<td>".concat(esc(a) || '—', "<small>").concat(p, "</small></td>");
+                  }).join(''), "<td><b>").concat(pts[i], "</b></td></tr>"); }).join(''), "</table><p class=\"hint\">\u067E\u0627\u0633\u062E \u06CC\u06A9\u062A\u0627 \u06F1\u06F0 \u0627\u0645\u062A\u06CC\u0627\u0632\u060C \u062A\u06A9\u0631\u0627\u0631\u06CC \u06F5 \u0627\u0645\u062A\u06CC\u0627\u0632. \u062F\u0631\u0633\u062A \u0628\u0648\u062F\u0646 \u062C\u0648\u0627\u0628 \u0631\u0627 \u062E\u0648\u062F\u062A\u0627\u0646 \u0642\u0636\u0627\u0648\u062A \u06A9\u0646\u06CC\u062F.</p>"), { next: gEsm }, '<button class="pri" data-a="next">دور بعد</button>');
+              }
+              onAct = function (i, v) {
+                  if (!ans[i] || done(i))
+                      return;
+                  ans[i].push(String(v).slice(0, 30));
+                  idx[i]++;
+                  ask(i);
+                  screen();
+                  if (Object.keys(ans).filter(function (x) { return players[x]; }).every(done))
+                      results();
+              };
+              Object.keys(ans).forEach(ask);
+              screen();
+          }
+          /* ---------- جاسوس ---------- */
+          var PLACES = ['فرودگاه', 'بیمارستان', 'مدرسه', 'رستوران', 'سینما', 'ساحل', 'قطار', 'بازار', 'کتابخانه', 'پارک', 'باشگاه ورزشی', 'عروسی', 'کشتی', 'دانشگاه'];
+          function gSpy() {
+              begin();
+              var cur = ids(), spy = pick(cur), place = pick(PLACES);
+              cur.forEach(function (i) { return sendTo(i, i === spy ? { title: 'تو جاسوسی 🕵️', text: 'مکان را نمی‌دانی. از بقیه سؤال بپرس، لو نرو و مکان را حدس بزن.' } : { title: 'مکان: ' + place, text: 'یکی از بازیکن‌ها جاسوس است. مکان را مستقیم نگو؛ با سؤال و جواب جاسوس را پیدا کن.' }); });
+              var left = 300;
+              var draw = function () { return page('جاسوس', "<p class=\"huge\">".concat(left / 60 | 0, ":").concat(String(left % 60).padStart(2, '0'), "</p><p>\u0628\u0647 \u0646\u0648\u0628\u062A \u0627\u0632 \u0647\u0645 \u0633\u0624\u0627\u0644 \u0628\u067E\u0631\u0633\u06CC\u062F. \u062C\u0627\u0633\u0648\u0633 \u0645\u06A9\u0627\u0646 \u0631\u0627 \u0646\u0645\u06CC\u200C\u062F\u0627\u0646\u062F.</p>"), { vote: vote }, '<button class="pri" data-a="vote">رأی‌گیری</button>'); };
+              var reveal = function (a) {
+                  var cnt = {};
+                  Object.values(a).forEach(function (v) { if (players[v])
+                      cnt[v] = (cnt[v] || 0) + 1; });
+                  var top = Object.keys(cnt).sort(function (x, y) { return cnt[y] - cnt[x]; });
+                  var caught = top[0] === spy && (top.length < 2 || cnt[top[1]] < cnt[top[0]]);
+                  ids().forEach(function (i) { if (caught && i !== spy)
+                      players[i].score += 1; if (!caught && i === spy)
+                      players[i].score += 2; });
+                  var sn = players[spy] ? players[spy].name : '(رفت)';
+                  sendAll({ title: caught ? 'جاسوس لو رفت!' : 'جاسوس فرار کرد!', text: 'جاسوس: ' + sn + '\nمکان: ' + place });
+                  page(caught ? 'جاسوس پیدا شد' : 'جاسوس فرار کرد', "<p class=\"who\">\u062C\u0627\u0633\u0648\u0633: ".concat(esc(sn), "</p><p class=\"huge\">").concat(place, "</p><p>").concat(caught ? 'بقیه ۱ امتیاز گرفتند.' : 'جاسوس ۲ امتیاز گرفت.', "</p>"), { next: gSpy }, '<button class="pri" data-a="next">دور بعد</button>');
+              };
+              function vote() {
+                  page('رأی‌گیری', '<p class="huge">؟</p><p>هر نفر روی گوشی‌اش رأی می‌دهد.</p>');
+                  collect(function (i, c) { return ({ title: 'جاسوس کیست؟', buttons: c.filter(function (j) { return j !== i; }).map(function (j) { return ({ id: j, label: players[j].name }); }) }); }, reveal);
+              }
+              draw();
+              every(function () { left--; if (left <= 0)
+                  vote();
+              else
+                  draw(); }, 1000);
+          }
+          /* ---------- کوییزها ---------- */
+          var Q_GEN = [
+              ['پایتخت استرالیا کدام شهر است؟', ['سیدنی', 'ملبورن', 'کانبرا', 'پرث'], 2],
+              ['بزرگ‌ترین سیاره‌ی منظومه‌ی شمسی کدام است؟', ['زحل', 'مشتری', 'نپتون', 'زمین'], 1],
+              ['سریع‌ترین حیوان خشکی کدام است؟', ['شیر', 'اسب', 'یوزپلنگ', 'کانگورو'], 2],
+              ['بلندترین قله‌ی جهان کدام است؟', ['کی‌تو', 'اورست', 'دماوند', 'کلیمانجارو'], 1],
+              ['بزرگ‌ترین اقیانوس جهان کدام است؟', ['اطلس', 'هند', 'منجمد شمالی', 'آرام'], 3],
+              ['نویسنده‌ی «بینوایان» کیست؟', ['ویکتور هوگو', 'تولستوی', 'دیکنز', 'بالزاک'], 0],
+              ['بیشترین گاز هوای زمین کدام است؟', ['اکسیژن', 'نیتروژن', 'دی‌اکسید کربن', 'هیدروژن'], 1],
+              ['چند استخوان در بدن انسان بزرگسال وجود دارد؟', ['۱۰۶', '۲۰۶', '۳۰۶', '۱۵۶'], 1],
+              ['به کدام سیاره «سیاره‌ی سرخ» می‌گویند؟', ['مریخ', 'زهره', 'عطارد', 'اورانوس'], 0],
+              ['هر تیم فوتبال چند بازیکن در زمین دارد؟', ['۹', '۱۰', '۱۱', '۱۲'], 2]
+          ];
+          var Q_IRAN = [
+              ['بلندترین قله‌ی ایران کدام است؟', ['علم‌کوه', 'سبلان', 'دماوند', 'الوند'], 2],
+              ['بزرگ‌ترین دریاچه‌ی ایران کدام است؟', ['ارومیه', 'بختگان', 'هامون', 'پریشان'], 0],
+              ['تخت جمشید در کدام استان است؟', ['اصفهان', 'فارس', 'خوزستان', 'یزد'], 1],
+              ['به کدام شهر «نصف جهان» می‌گویند؟', ['شیراز', 'تبریز', 'اصفهان', 'مشهد'], 2],
+              ['آرامگاه حافظ در کدام شهر است؟', ['شیراز', 'نیشابور', 'طوس', 'همدان'], 0],
+              ['بزرگ‌ترین جزیره‌ی ایران کدام است؟', ['کیش', 'قشم', 'هرمز', 'خارک'], 1],
+              ['مرکز استان گیلان کدام شهر است؟', ['رشت', 'ساری', 'گرگان', 'اردبیل'], 0],
+              ['برج میلاد در کدام شهر است؟', ['اصفهان', 'مشهد', 'تهران', 'تبریز'], 2],
+              ['آخرین ماه سال شمسی چیست؟', ['بهمن', 'اسفند', 'آبان', 'دی'], 1],
+              ['تنگه‌ی هرمز کدام دو دریا را به هم وصل می‌کند؟', ['خزر و عمان', 'سرخ و مدیترانه', 'خلیج فارس و دریای عمان', 'خزر و خلیج فارس'], 2]
+          ];
+          var Q_SCI = [
+              ['نزدیک‌ترین ستاره به زمین کدام است؟', ['شعرای یمانی', 'خورشید', 'پروکسیما', 'ستاره‌ی قطبی'], 1],
+              ['فرمول شیمیایی نمک خوراکی کدام است؟', ['NaCl', 'H2O', 'CO2', 'KCl'], 0],
+              ['نماد شیمیایی آهن کدام است؟', ['Au', 'Ag', 'Fe', 'Pb'], 2],
+              ['کدام عضو بدن خون را پمپ می‌کند؟', ['کبد', 'ریه', 'قلب', 'کلیه'], 2],
+              ['نظریه‌ی نسبیت از کیست؟', ['نیوتن', 'اینشتین', 'گالیله', 'تسلا'], 1],
+              ['آب در سطح دریا در چند درجه‌ی سانتی‌گراد می‌جوشد؟', ['۵۰', '۸۰', '۱۰۰', '۱۲۰'], 2],
+              ['گیاهان برای فتوسنتز چه گازی جذب می‌کنند؟', ['اکسیژن', 'دی‌اکسید کربن', 'نیتروژن', 'هلیوم'], 1],
+              ['کدام سیاره حلقه‌های معروف دارد؟', ['مریخ', 'زحل', 'زهره', 'عطارد'], 1],
+              ['سخت‌ترین ماده‌ی طبیعی کدام است؟', ['آهن', 'گرانیت', 'الماس', 'طلا'], 2],
+              ['بزرگ‌ترین عضو بدن انسان کدام است؟', ['کبد', 'مغز', 'پوست', 'ریه'], 2]
+          ];
+          var Q_LIT = [
+              ['«مثنوی معنوی» اثر کیست؟', ['سعدی', 'مولوی', 'حافظ', 'نظامی'], 1],
+              ['«بوف کور» نوشته‌ی کیست؟', ['صادق هدایت', 'جلال آل‌احمد', 'بزرگ علوی', 'صادق چوبک'], 0],
+              ['«گلستان» و «بوستان» از کیست؟', ['فردوسی', 'سعدی', 'عطار', 'خیام'], 1],
+              ['«منطق‌الطیر» اثر کیست؟', ['عطار', 'مولوی', 'جامی', 'سنایی'], 0],
+              ['«شاهنامه» را چه کسی سرود؟', ['فردوسی', 'خیام', 'رودکی', 'ناصرخسرو'], 0],
+              ['«لیلی و مجنون» را کدام شاعر سروده است؟', ['حافظ', 'سعدی', 'نظامی', 'انوری'], 2],
+              ['پدر رستم کیست؟', ['سام', 'زال', 'کیکاووس', 'گودرز'], 1],
+              ['شب یلدا در کدام فصل است؟', ['پاییز', 'بهار', 'تابستان', 'زمستان'], 3],
+              ['کدام ساز، ایرانی است؟', ['پیانو', 'سنتور', 'ساکسیفون', 'هارپ'], 1],
+              ['خیام بیشتر به کدام قالب شعری معروف است؟', ['مثنوی', 'قصیده', 'رباعی', 'غزل'], 2]
+          ];
+          var Q_SPORT = [
+              ['جام جهانی فوتبال هر چند سال برگزار می‌شود؟', ['۲', '۳', '۴', '۵'], 2],
+              ['صفحه‌ی شطرنج چند خانه دارد؟', ['۴۸', '۶۴', '۸۱', '۱۰۰'], 1],
+              ['نماد المپیک چند حلقه دارد؟', ['۴', '۵', '۶', '۷'], 1],
+              ['در بسکتبال هر تیم چند نفر هم‌زمان در زمین دارد؟', ['۵', '۶', '۷', '۱۱'], 0],
+              ['در والیبال هر تیم چند بازیکن در زمین دارد؟', ['۴', '۵', '۶', '۷'], 2],
+              ['مسافت ماراتن حدوداً چند کیلومتر است؟', ['۲۱', '۴۲', '۵۰', '۱۰'], 1],
+              ['ویمبلدون مسابقات کدام ورزش است؟', ['گلف', 'تنیس', 'کریکت', 'اسکی'], 1],
+              ['پنالتی فوتبال از چند متری زده می‌شود؟', ['۹', '۱۲', '۱۱', '۱۶'], 2],
+              ['المپیک باستان در کدام کشور برگزار می‌شد؟', ['ایتالیا', 'مصر', 'یونان', 'ایران'], 2],
+              ['پیراهن تیم ملی برزیل چه رنگی است؟', ['آبی', 'زرد', 'قرمز', 'سبز'], 1]
+          ];
+          function genMath() {
+              var out = [];
+              for (var n = 0; n < 8; n++) {
+                  var t = Math.random() * 3 | 0, a = 2 + (Math.random() * 18 | 0), b = 2 + (Math.random() * 12 | 0);
+                  var q = void 0, r = void 0;
+                  if (t === 0) {
+                      q = a + ' + ' + b;
+                      r = a + b;
+                  }
+                  else if (t === 1) {
+                      q = (a + b) + ' − ' + b;
+                      r = a;
+                  }
+                  else {
+                      q = a + ' × ' + b;
+                      r = a * b;
+                  }
+                  var o = [r];
+                  while (o.length < 4) {
+                      var d = r + ((Math.random() * 10 | 0) - 5);
+                      if (d >= 0 && o.indexOf(d) < 0)
+                          o.push(d);
+                  }
+                  var arr = shuffle(o);
+                  out.push(['\u200e' + q + ' = ؟', arr.map(function (x) { return '\u200e' + x; }), arr.indexOf(r)]);
+              }
+              return out;
+          }
+          function quiz(title, bank) {
+              begin();
+              var qs = typeof bank === 'function' ? bank().slice(0, 6) : shuffle(bank).slice(0, 6);
+              var N = qs.length, sc = {};
+              ids().forEach(function (i) { return sc[i] = 0; });
+              var k = 0;
+              var ask = function () {
+                  var q = qs[k], got = {}, t0 = Date.now();
+                  var left = 15, closed = false, timer;
+                  var cur = ids();
+                  cur.forEach(function (i) { return sendTo(i, { title: "\u0633\u0624\u0627\u0644 ".concat(k + 1, " \u0627\u0632 ").concat(N), text: q[0], buttons: q[1].map(function (t, j) { return ({ id: String(j), label: t, cls: COL[j] }); }) }); });
+                  var draw = function () { return page(title, "<p class=\"verse\">".concat(wrapT(q[0], 36), "</p><div class=\"opts\">").concat(q[1].map(function (t, j) { return "<div class=\"opt ".concat(COL[j], "\">").concat(esc(t), "</div>"); }).join(''), "</div><p class=\"who\">").concat(left, " \u062B\u0627\u0646\u06CC\u0647 \u2014 ").concat(Object.keys(got).length, "/").concat(cur.length, " \u067E\u0627\u0633\u062E</p>")); };
+                  var end = function () {
+                      if (closed)
+                          return;
+                      closed = true;
+                      clearInterval(timer);
+                      onAct = null;
+                      var right = [];
+                      cur.forEach(function (i) { if (got[i] && got[i].v === q[2] && players[i]) {
+                          var p = 5 + Math.round(5 * Math.max(0, 1 - got[i].dt / 15000));
+                          sc[i] += p;
+                          players[i].score += p;
+                          right.push(nm(i) + ' (+' + p + ')');
+                          sendTo(i, { title: 'درست ✓', text: '+' + p + ' امتیاز' });
+                      }
+                      else
+                          sendTo(i, { title: 'نادرست ✗', text: 'پاسخ درست: ' + q[1][q[2]] }); });
+                      page(title, "<p class=\"verse\">".concat(wrapT(q[0], 36), "</p><div class=\"opts\">").concat(q[1].map(function (t, j) { return "<div class=\"opt ".concat(j === q[2] ? COL[j] : 'no ' + COL[j], "\">").concat(esc(t), "</div>"); }).join(''), "</div><p class=\"who\">").concat(right.join('، ') || 'کسی درست جواب نداد', "</p>"));
+                      later(function () {
+                          k++;
+                          if (k < N)
+                              ask();
+                          else {
+                              var r = cur.filter(function (i) { return players[i]; }).sort(function (a, b) { return sc[b] - sc[a]; });
+                              sendAll({ title: 'کوییز تمام شد', text: 'نتیجه روی صفحه‌ی میز است.' });
+                              page(title, "<p class=\"who\">\u0628\u0631\u0646\u062F\u0647: ".concat(r.length ? nm(r[0]) : '—', "</p><table>").concat(r.map(function (i, n) { return "<tr><td>".concat(n + 1, "</td><th>").concat(nm(i), "</th><td>").concat(sc[i], "</td></tr>"); }).join(''), "</table>"), { again: function () { return quiz(title, bank); } }, '<button class="pri" data-a="again">دوباره</button>');
+                          }
+                      }, 4000);
+                  };
+                  onAct = function (i, v) {
+                      if (closed || got[i] || !cur.includes(i))
+                          return;
+                      got[i] = { v: +v, dt: Date.now() - t0 };
+                      sendTo(i, { title: 'ثبت شد ✓', text: 'منتظر بقیه…' });
+                      if (cur.every(function (x) { return got[x] || !players[x]; }))
+                          end();
+                      else
+                          draw();
+                  };
+                  timer = every(function () { left--; if (left <= 0)
+                      end();
+                  else
+                      draw(); }, 1000);
+                  draw();
+              };
+              ask();
+          }
+          /* ---------- پانتومیم و توصیف ---------- */
+          var W_ANIM = ['گربه', 'فیل', 'میمون', 'پنگوئن', 'ماهی', 'کانگورو', 'مار', 'خرگوش', 'شتر', 'مرغ', 'عقاب', 'خرس'];
+          var W_JOB = ['پزشک', 'راننده', 'آشپز', 'نجار', 'معلم', 'خلبان', 'آرایشگر', 'فوتبالیست', 'عکاس', 'نقاش', 'آتش‌نشان', 'خبرنگار'];
+          var W_OBJ = ['یخچال', 'چای', 'قاشق', 'موبایل', 'چتر', 'آینه', 'کتاب', 'ساعت', 'چراغ‌قوه', 'فرش', 'سماور', 'هندوانه', 'پیتزا', 'کباب'];
+          var W_MOV = ['دایی‌جان ناپلئون', 'جدایی نادر از سیمین', 'بچه‌های آسمان', 'پایتخت', 'کلاه قرمزی', 'مارمولک', 'شب‌های برره', 'گاو', 'طعم گیلاس', 'قصه‌های مجید', 'ستایش', 'آژانس شیشه‌ای'];
+          function charade(title, words, rule) {
+              begin();
+              var order = shuffle(ids()), deck = shuffle(words);
+              var ti = 0, di = 0;
+              var nextW = function () { return deck[di++ % deck.length]; };
+              var turn = function () {
+                  if (ti >= order.length)
+                      return finish(title, function () { return charade(title, words, rule); });
+                  var actor = order[ti];
+                  if (!players[actor]) {
+                      ti++;
+                      return turn();
+                  }
+                  var left = 60, cur = nextW(), state = 'play', got = 0;
+                  var word = function () { return sendTo(actor, { title: 'کلمه‌ی تو', text: cur + '\n\n' + rule, buttons: [{ id: 'ok', label: 'حدس زدند ✓', cls: 'pri' }, { id: 'skip', label: 'رد کن' }] }); };
+                  var draw = function () { return page(title, "<p class=\"who\">".concat(nm(actor), " \u062A\u0648\u0636\u06CC\u062D \u0645\u06CC\u200C\u062F\u0647\u062F</p><p class=\"huge\">").concat(left, "</p><p>\u062F\u0631\u0633\u062A \u062D\u062F\u0633 \u0632\u062F\u0647\u200C\u0647\u0627: ").concat(got, "</p>"), { skip: function () { left = 0; fin(); } }, '<button data-a="skip">پایان نوبت</button>'); };
+                  var fin = function () { ti++; onAct = null; sendTo(actor, { title: 'نوبتت تمام شد', text: got + ' کلمه درست' }); turn(); };
+                  ids().forEach(function (i) { return i !== actor && sendTo(i, { title: 'حدس بزنید!', text: players[actor].name + ' توضیح می‌دهد.' }); });
+                  word();
+                  draw();
+                  onAct = function (i, v) {
+                      if (i !== actor)
+                          return;
+                      if (state === 'pick') {
+                          if (players[v] && v !== actor) {
+                              players[v].score += 1;
+                              players[actor].score += 1;
+                              got++;
+                          }
+                          cur = nextW();
+                          state = 'play';
+                          word();
+                          draw();
+                          return;
+                      }
+                      if (v === 'skip') {
+                          cur = nextW();
+                          word();
+                      }
+                      else if (v === 'ok') {
+                          state = 'pick';
+                          sendTo(actor, { title: 'چه کسی حدس زد؟', buttons: ids().filter(function (j) { return j !== actor; }).map(function (j) { return ({ id: j, label: players[j].name }); }).concat([{ id: 'none', label: 'هیچ‌کس' }]) });
+                      }
+                  };
+                  every(function () { left--; if (left <= 0)
+                      fin();
+                  else
+                      draw(); }, 1000);
+              };
+              turn();
+          }
+          /* ---------- رأی‌گیری‌ها و مهمانی ---------- */
+          var WHO = ['چه کسی بیشتر دیر می‌کند؟', 'چه کسی آشپزی‌اش بهتر است؟', 'چه کسی اگر برنده‌ی میلیارد شود زودتر خرجش می‌کند؟', 'چه کسی بیشتر وسط فیلم خوابش می‌برد؟', 'چه کسی بهتر جوک تعریف می‌کند؟', 'چه کسی بیشتر در سفر گم می‌شود؟', 'چه کسی زودتر در بازی دعوا می‌کند؟', 'چه کسی بیشتر گوشی‌اش را فراموش می‌کند؟', 'چه کسی رانندگی‌اش بهتر است؟', 'چه کسی صبح زودتر بیدار می‌شود؟', 'چه کسی بیشتر سلفی می‌گیرد؟', 'چه کسی در جمع شلوغ بیشتر حرف می‌زند؟'];
+          function whoMost() {
+              begin();
+              var qs = shuffle(WHO).slice(0, 6);
+              var k = 0;
+              var round = function () {
+                  page('چه کسی بیشتر؟', "<p class=\"verse\">".concat(qs[k], "</p><p>\u0631\u0648\u06CC \u06AF\u0648\u0634\u06CC\u200C\u0627\u062A \u0631\u0623\u06CC \u0628\u062F\u0647.</p>"));
+                  collect(function (i, c) { return ({ title: "\u0633\u0624\u0627\u0644 ".concat(k + 1, " \u0627\u0632 ").concat(qs.length), text: qs[k], buttons: c.filter(function (j) { return j !== i; }).map(function (j) { return ({ id: j, label: players[j].name }); }) }); }, function (a) {
+                      var cnt = {};
+                      Object.values(a).forEach(function (v) { if (players[v])
+                          cnt[v] = (cnt[v] || 0) + 1; });
+                      var mx = Math.max.apply(Math, __spreadArray([0], Object.values(cnt), false)), win = Object.keys(cnt).filter(function (x) { return cnt[x] === mx && mx > 0; });
+                      win.forEach(function (w) { return players[w].score += 1; });
+                      sendAll({ title: 'نتیجه روی صفحه است', text: win.map(function (w) { return players[w].name; }).join(' و ') });
+                      page('چه کسی بیشتر؟', "<p class=\"verse\">".concat(qs[k], "</p><p class=\"who\">").concat(win.map(nm).join(' و ') || '—', "</p><p>").concat(Object.keys(cnt).map(function (x) { return nm(x) + ': ' + cnt[x]; }).join(' | '), "</p>"));
+                      later(function () { k++; if (k < qs.length)
+                          round();
+                      else
+                          finish('چه کسی بیشتر؟', whoMost); }, 4000);
+                  });
+              };
+              round();
+          }
+          var EITH = [['چای', 'قهوه'], ['کوه', 'دریا'], ['صبح‌خیز', 'شب‌زنده‌دار'], ['شمال', 'جنوب'], ['زمستان', 'تابستان'], ['کتاب', 'فیلم'], ['پیتزا', 'کباب'], ['سفر با ماشین', 'سفر با هواپیما'], ['گربه', 'سگ'], ['پول بیشتر', 'وقت بیشتر'], ['پرواز کردن', 'نامرئی شدن'], ['شیرین', 'شور']];
+          function either() {
+              begin();
+              var qs = shuffle(EITH).slice(0, 6);
+              var k = 0;
+              var round = function () {
+                  var _a = qs[k], x = _a[0], y = _a[1];
+                  page('یا این یا اون', "<p class=\"verse\">".concat(x, " &nbsp;\u06CC\u0627&nbsp; ").concat(y, "\u061F</p><p>\u0631\u0648\u06CC \u06AF\u0648\u0634\u06CC\u200C\u0627\u062A \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646.</p>"));
+                  collect({ title: "\u0633\u0624\u0627\u0644 ".concat(k + 1, " \u0627\u0632 ").concat(qs.length), text: 'کدام را انتخاب می‌کنی؟', buttons: [{ id: '0', label: x, cls: 'c-b' }, { id: '1', label: y, cls: 'c-r' }] }, function (a) {
+                      var g = [[], []];
+                      Object.keys(a).forEach(function (i) { return g[+a[i] === 1 ? 1 : 0].push(i); });
+                      var win = g[0].length > g[1].length ? 0 : g[1].length > g[0].length ? 1 : -1;
+                      if (win >= 0)
+                          g[win].forEach(function (i) { return players[i] && (players[i].score += 1); });
+                      sendAll({ title: 'نتیجه روی صفحه است', text: win < 0 ? 'مساوی' : 'اکثریت: ' + qs[k][win] });
+                      page('یا این یا اون', "<div class=\"opts\"><div class=\"opt c-b\">".concat(x, "<br>").concat(g[0].map(nm).join('، ') || '—', "</div><div class=\"opt c-r\">").concat(y, "<br>").concat(g[1].map(nm).join('، ') || '—', "</div></div><p>").concat(win < 0 ? 'مساوی شد!' : 'اکثریت امتیاز می‌گیرد.', "</p>"));
+                      later(function () { k++; if (k < qs.length)
+                          round();
+                      else
+                          finish('یا این یا اون', either); }, 4000);
+                  });
+              };
+              round();
+          }
+          var TRUTH = ['خنده‌دارترین اتفاق زندگی‌ات چه بود؟', 'آخرین دروغی که گفتی چه بود؟', 'از کدام غذای محبوب همه بدت می‌آید؟', 'بزرگ‌ترین ترست چیست؟', 'اگر یک روز نامرئی بودی چه می‌کردی؟', 'عجیب‌ترین خوابی که دیده‌ای چیست؟', 'کدام عادت خودت را دوست نداری؟', 'بهترین خاطره‌ی کودکی‌ات چیست؟'];
+          var DARE = ['۳۰ ثانیه مثل گربه صدا دربیاور.', 'یک ضرب‌المثل را با حرکت نشان بده تا بقیه حدس بزنند.', 'یک جمله را با لهجه‌ی دیگری بگو.', '۱۰ ثانیه مثل ربات راه برو.', 'یک ترانه را با آهنگ مسخره بخوان.', '۲۰ ثانیه بدون خندیدن به چشم نفر روبه‌رو نگاه کن.', 'صدای یک حیوان را در بیاور تا بقیه حدس بزنند.', 'با دست چپ اسمت را در هوا بنویس.'];
+          function truthDare() {
+              begin();
+              var turn = function () {
+                  var p = pick(ids());
+                  ids().forEach(function (i) { return i !== p && sendTo(i, { title: 'نوبت ' + players[p].name, text: 'منتظر انتخابش باشید.' }); });
+                  sendTo(p, { title: 'نوبت توست!', buttons: [{ id: 't', label: 'حقیقت', cls: 'c-b' }, { id: 'd', label: 'جرئت', cls: 'c-r' }] });
+                  page('جرئت یا حقیقت', "<p class=\"who\">".concat(nm(p), "</p><p class=\"huge\">\u061F</p><p>\u062D\u0642\u06CC\u0642\u062A \u06CC\u0627 \u062C\u0631\u0626\u062A\u061F</p>"));
+                  onAct = function (i, v) {
+                      if (i !== p)
+                          return;
+                      if (v === 'n') {
+                          turn();
+                          return;
+                      }
+                      var s = pick(v === 't' ? TRUTH : DARE);
+                      sendTo(p, { title: v === 't' ? 'حقیقت' : 'جرئت', text: s, buttons: [{ id: 'n', label: 'انجام شد، نفر بعد', cls: 'pri' }] });
+                      page(v === 't' ? 'حقیقت' : 'جرئت', "<p class=\"who\">".concat(nm(p), "</p><p class=\"verse\">").concat(s, "</p>"), { next: turn }, '<button class="pri" data-a="next">نفر بعد</button>');
+                  };
+              };
+              turn();
+          }
+          var SAME = ['یک میوه', 'یک رنگ', 'یک شهر ایران', 'یک حیوان', 'یک غذای ایرانی', 'یک شغل', 'یک نوشیدنی', 'یک ورزش', 'یک وسیله‌ی آشپزخانه', 'یک ماه از سال', 'یک کشور خارجی', 'یک عدد بین ۱ تا ۱۰'];
+          function sameWord() {
+              begin();
+              var qs = shuffle(SAME).slice(0, 5);
+              var k = 0;
+              var round = function () {
+                  page('همنظری', "<p class=\"verse\">".concat(qs[k], "</p><p>\u0647\u0645\u0647 \u0628\u0627 \u0647\u0645 \u06CC\u06A9 \u0686\u06CC\u0632 \u0628\u0646\u0648\u06CC\u0633\u06CC\u062F. \u062C\u0648\u0627\u0628\u200C\u0647\u0627\u06CC \u06CC\u06A9\u0633\u0627\u0646 \u0627\u0645\u062A\u06CC\u0627\u0632 \u0645\u06CC\u200C\u06AF\u06CC\u0631\u0646\u062F!</p>"));
+                  collect({ title: "\u062F\u0648\u0631 ".concat(k + 1, " \u0627\u0632 ").concat(qs.length), text: qs[k] + ' بنویس', input: { ph: 'بنویس…', btn: 'ثبت' } }, function (a) {
+                      var g = {};
+                      Object.keys(a).forEach(function (i) { var n = norm(a[i]); if (n)
+                          (g[n] = g[n] || []).push(i); });
+                      var rows = '';
+                      Object.keys(g).forEach(function (n) { var m = g[n]; if (m.length > 1)
+                          m.forEach(function (i) { return players[i] && (players[i].score += 3); }); rows += "<tr><td>".concat(esc(a[m[0]]), "</td><td>").concat(m.map(nm).join('، '), "</td><td>").concat(m.length > 1 ? '+۳' : '', "</td></tr>"); });
+                      sendAll({ title: 'نتیجه روی صفحه است', text: '' });
+                      page('همنظری', "<p class=\"verse\">".concat(qs[k], "</p><table>").concat(rows || '<tr><td>کسی ننوشت</td></tr>', "</table>"));
+                      later(function () { k++; if (k < qs.length)
+                          round();
+                      else
+                          finish('همنظری', sameWord); }, 5000);
+                  });
+              };
+              round();
+          }
+          /* ---------- سرعتی و حافظه ---------- */
+          function rps() {
+              begin();
+              var k = 0;
+              var E = { r: '✊', p: '✋', s: '✌️' }, B = { r: 's', s: 'p', p: 'r' };
+              var round = function () {
+                  page('سنگ کاغذ قیچی', "<p class=\"huge\">".concat(k + 1, "/5</p><p>\u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F.</p>"));
+                  collect({ title: "\u062F\u0648\u0631 ".concat(k + 1, " \u0627\u0632 \u06F5"), text: 'انتخاب کن', buttons: [{ id: 'r', label: '✊ سنگ' }, { id: 'p', label: '✋ کاغذ' }, { id: 's', label: '✌️ قیچی' }] }, function (a) {
+                      var cur = Object.keys(a), w = {};
+                      cur.forEach(function (i) { return w[i] = 0; });
+                      cur.forEach(function (i) { return cur.forEach(function (j) { if (B[a[i]] === a[j])
+                          w[i]++; }); });
+                      cur.forEach(function (i) { return players[i] && (players[i].score += w[i]); });
+                      sendAll({ title: 'نتیجه روی صفحه است', text: '' });
+                      page('سنگ کاغذ قیچی', "<table>".concat(cur.map(function (i) { return "<tr><th>".concat(nm(i), "</th><td style=\"font-size:2rem\">").concat(E[a[i]], "</td><td>").concat(w[i] ? '+' + w[i] : '', "</td></tr>"); }).join(''), "</table>"));
+                      later(function () { k++; if (k < 5)
+                          round();
+                      else
+                          finish('سنگ کاغذ قیچی', rps); }, 3500);
+                  });
+              };
+              round();
+          }
+          function twoThird() {
+              begin();
+              var k = 0;
+              var round = function () {
+                  page('دو سوم میانگین', "<p class=\"verse\">\u06CC\u06A9 \u0639\u062F\u062F \u0627\u0632 \u06F0 \u062A\u0627 \u06F1\u06F0\u06F0 \u0628\u0646\u0648\u06CC\u0633. \u0647\u0631 \u06A9\u0633 \u0628\u0647 \u062F\u0648 \u0633\u0648\u0645 \u0645\u06CC\u0627\u0646\u06AF\u06CC\u0646 \u0647\u0645\u0647 \u0646\u0632\u062F\u06CC\u06A9\u200C\u062A\u0631 \u0628\u0627\u0634\u062F \u0628\u0631\u0646\u062F\u0647 \u0627\u0633\u062A.</p><p class=\"huge\">".concat(k + 1, "/3</p>"));
+                  collect({ title: "\u062F\u0648\u0631 ".concat(k + 1, " \u0627\u0632 \u06F3"), text: 'یک عدد از ۰ تا ۱۰۰', input: { ph: 'عدد', btn: 'ثبت' } }, function (a) {
+                      var cur = Object.keys(a), n = {};
+                      cur.forEach(function (i) { var x = num(a[i]); if (isNaN(x))
+                          x = 50; n[i] = Math.max(0, Math.min(100, x)); });
+                      var target = cur.reduce(function (s, i) { return s + n[i]; }, 0) / cur.length * 2 / 3;
+                      var best = Math.min.apply(Math, cur.map(function (i) { return Math.abs(n[i] - target); }));
+                      var win = cur.filter(function (i) { return Math.abs(n[i] - target) === best; });
+                      win.forEach(function (i) { return players[i] && (players[i].score += 1); });
+                      sendAll({ title: 'نتیجه روی صفحه است', text: 'هدف: ' + target.toFixed(1) });
+                      page('دو سوم میانگین', "<p class=\"huge\">".concat(target.toFixed(1), "</p><table>").concat(cur.map(function (i) { return "<tr><th>".concat(nm(i), "</th><td>").concat(n[i], "</td><td>").concat(win.includes(i) ? '✓ +1' : '', "</td></tr>"); }).join(''), "</table>"));
+                      later(function () { k++; if (k < 3)
+                          round();
+                      else
+                          finish('دو سوم میانگین', twoThird); }, 4500);
+                  });
+              };
+              round();
+          }
+          function tapRace() {
+              begin();
+              var c = {};
+              ids().forEach(function (i) { return c[i] = 0; });
+              var left = 10;
+              sendAll({ title: 'تند بزن!', text: '۱۰ ثانیه وقت داری.', buttons: [{ id: 't', label: '👆', cls: 'pri tap' }], keep: true });
+              var draw = function () { var mx = Math.max.apply(Math, __spreadArray([1], Object.values(c), false)); page('تپ‌تپ', "<p class=\"huge\">".concat(left, "</p>").concat(ids().map(function (i) { return "<div class=\"pl\" style=\"margin:.3em 0;display:block\"><b>".concat(nm(i), "</b> ").concat(c[i], "<div style=\"height:.8em;border-radius:99px;background:var(--turq);width:").concat(c[i] / mx * 100, "%\"></div></div>"); }).join(''))); };
+              onAct = function (i, v) { if (c[i] !== undefined && left > 0)
+                  c[i]++; };
+              draw();
+              var t = every(function () {
+                  left--;
+                  if (left <= 0) {
+                      clearInterval(t);
+                      onAct = null;
+                      var mx_1 = Math.max.apply(Math, Object.values(c));
+                      ids().filter(function (i) { return c[i] === mx_1; }).forEach(function (i) { return players[i].score += 1; });
+                      sendAll({ title: 'تمام شد', text: 'نتیجه روی صفحه است.' });
+                      page('تپ‌تپ', '<table>' + ids().sort(function (a, b) { return c[b] - c[a]; }).map(function (i) { return "<tr><th>".concat(nm(i), "</th><td>").concat(c[i], "</td></tr>"); }).join('') + '</table>', { again: tapRace }, '<button class="pri" data-a="again">دوباره</button>');
+                  }
+                  else
+                      draw();
+              }, 1000);
+          }
+          function simon() {
+              begin();
+              var seq = [];
+              var alive = {};
+              ids().forEach(function (i) { return alive[i] = 1; });
+              var listening = false;
+              var pos = {}, best = {};
+              ids().forEach(function (i) { return best[i] = 0; });
+              var btns = COL.map(function (c, k) { return ({ id: String(k), label: '●', cls: c }); });
+              var lit = function (k, msg) { return tv("<div class=\"stage\"><h2>\u062D\u0627\u0641\u0638\u0647</h2><p class=\"who\">".concat(msg || 'نگاه کن', "</p><div class=\"opts\">").concat(COL.map(function (c, j) { return "<div class=\"sq ".concat(c).concat(j === k ? ' lit' : '', "\"></div>"); }).join(''), "</div><p>\u0637\u0648\u0644 \u062F\u0646\u0628\u0627\u0644\u0647: ").concat(seq.length, "</p><div class=\"row\" style=\"justify-content:center\"><button data-a=\"back\">\u0644\u0627\u0628\u06CC</button></div></div>"), { back: lobby }); };
+              var round = function () {
+                  seq.push(Math.random() * 4 | 0);
+                  listening = false;
+                  ids().forEach(function (i) { return pos[i] = 0; });
+                  sendAll({ title: 'نگاه کن 👀', text: 'دنباله را روی صفحه‌ی میز حفظ کن.', buttons: btns, cols: 2, keep: true });
+                  lit(-1);
+                  seq.forEach(function (c, n) { later(function () { return lit(c); }, 900 + n * 800); later(function () { return lit(-1); }, 900 + n * 800 + 500); });
+                  later(function () { listening = true; lit(-1, 'نوبت شماست!'); sendAll({ title: 'تکرار کن!', text: 'همان ترتیب را بزن.', buttons: btns, cols: 2, keep: true }); }, 900 + seq.length * 800);
+              };
+              var check = function () {
+                  if (!Object.keys(alive).every(function (i) { return pos[i] >= seq.length; }))
+                      return;
+                  listening = false;
+                  var cur = ids();
+                  var na = Object.keys(alive).length;
+                  if (na === 0 || (cur.length > 1 && na <= 1)) {
+                      onAct = null;
+                      cur.forEach(function (i) { return players[i].score += best[i]; });
+                      sendAll({ title: 'تمام شد', text: 'نتیجه روی صفحه است.' });
+                      page('حافظه', '<table>' + cur.sort(function (a, b) { return best[b] - best[a]; }).map(function (i) { return "<tr><th>".concat(nm(i), "</th><td>").concat(best[i], " \u0645\u0631\u062D\u0644\u0647</td></tr>"); }).join('') + '</table>', { again: simon }, '<button class="pri" data-a="again">دوباره</button>');
+                  }
+                  else
+                      later(round, 1200);
+              };
+              onAct = function (i, v) {
+                  if (!listening || !alive[i])
+                      return;
+                  if (+v === seq[pos[i]]) {
+                      pos[i]++;
+                      if (pos[i] >= seq.length) {
+                          best[i] = seq.length;
+                          sendTo(i, { title: 'درست! ✓', text: 'منتظر بقیه…' });
+                          check();
+                      }
+                  }
+                  else {
+                      delete alive[i];
+                      sendTo(i, { title: 'اشتباه ✗', text: 'حذف شدی. بقیه را تماشا کن.' });
+                      check();
+                  }
+              };
+              round();
+          }
+          /* ---------- کارت‌ها ---------- */
+          var RN = function (r) { return ({ 1: 'A', 11: 'J', 12: 'Q', 13: 'K' }[r] || String(r)); };
+          var cardsDeck = function () { var d = []; for (var _i = 0, _a = '♠♥♦♣'; _i < _a.length; _i++) {
+              var s = _a[_i];
+              for (var r = 1; r <= 13; r++)
+                  d.push({ s: s, r: r });
+          } return shuffle(d); };
+          var cTxt = function (c) { return RN(c.r) + c.s; };
+          var cHtml = function (c, cls) { var r = RN(c.r); return '<span class="pcd ' + ('♥♦'.includes(c.s) ? 'red ' : '') + (cls || '') + '"><i>' + r + '</i><u>' + c.s + '</u><b>' + c.s + '</b><em>' + r + '</em></span>'; };
+          var cBack = '<span class="pcd back"></span>';
+          var pcObj = function (c) { return ({ r: RN(c.r), s: c.s }); };
+          var ucObj = function (c) { return ({ c: c.c, v: (c.c === 'k' && c.v === 'W') ? '' : uLab(c) }); };
+          var uCard = function (c) { var v = (c.c === 'k' && c.v === 'W') ? '' : uLab(c); return '<span class="ucd c-' + c.c + (v.length > 2 ? ' sm' : '') + '"><i>' + v + '</i><span class="ov"></span><b>' + v + '</b><em>' + v + '</em></span>'; };
+          var ucBack = '<span class="ucd back"><span class="ov"></span><b>UNO</b></span>';
+          var miniBacks = function (n) { var s = ''; for (var k = 0; k < Math.min(n, 10); k++)
+              s += '<span class="mb"></span>'; return s + (n > 10 ? ' +' + (n - 10) : ''); };
+          var sCls = function (c) { return '♥♦'.includes(c.s) ? 's-red' : 's-blk'; };
+          /* ---------- بلک‌جک ---------- */
+          var bjv = function (h) { var t = 0, a = 0; h.forEach(function (c) { if (c.r === 1) {
+              a++;
+              t += 11;
+          }
+          else
+              t += Math.min(c.r, 10); }); while (t > 21 && a) {
+              t -= 10;
+              a--;
+          } return t; };
+          function blackjack() {
+              begin();
+              var d = cardsDeck(), dl = [d.pop(), d.pop()], H = {}, st = {};
+              ids().forEach(function (i) { H[i] = [d.pop(), d.pop()]; st[i] = bjv(H[i]) >= 21 ? 's' : 'p'; });
+              var lab = { p: 'در حال بازی', s: 'ایستاد', bust: 'سوخت' };
+              var show = function (fin, res) { return page('بلک‌جک', '<div class="felt"><div class="pblk"><div class="who"><span class="tg">بانکدار</span>' + (fin ? '<span class="tg">جمع ' + N(bjv(dl)) + '</span>' : '') + '</div>' + (fin ? dl.map(function (c) { return cHtml(c); }).join('') : cHtml(dl[0]) + cBack) + '</div><div>' + ids().map(function (i) { return '<div class="pblk"><div class="who"><span class="tg">' + nm(i) + '</span><span class="tg">جمع ' + N(bjv(H[i])) + '</span><span class="tg st">' + (res ? res[i] : lab[st[i]]) + '</span></div>' + H[i].map(function (c) { return cHtml(c); }).join('') + '</div>'; }).join('') + '</div></div>', { again: blackjack }, fin ? '<button class="pri" data-a="again">دست بعد</button>' : ''); };
+              var upd = function (i) {
+                  var t = 'جمع: ' + bjv(H[i]);
+                  var cards = H[i].map(function (c) { return ({ pc: pcObj(c) }); });
+                  sendTo(i, st[i] === 'p' ? { title: 'دست تو', text: t, cards: cards, buttons: [{ id: 'h', label: 'کارت بگیر', cls: 'pri' }, { id: 's', label: 'بس است' }] } : { title: st[i] === 'bust' ? 'سوختی ✗' : 'ایستادی', text: t + '\n\nمنتظر بقیه…', cards: cards });
+              };
+              var check = function () {
+                  if (!ids().every(function (i) { return st[i] !== 'p'; }))
+                      return;
+                  onAct = null;
+                  while (bjv(dl) < 17)
+                      dl.push(d.pop());
+                  var dv = bjv(dl), res = {};
+                  ids().forEach(function (i) {
+                      var v = bjv(H[i]);
+                      if (st[i] === 'bust') {
+                          res[i] = 'باخت';
+                      }
+                      else if (dv > 21 || v > dv) {
+                          res[i] = 'برد';
+                          players[i].score += 1;
+                      }
+                      else if (v === dv)
+                          res[i] = 'مساوی';
+                      else
+                          res[i] = 'باخت';
+                      sendTo(i, { title: res[i], text: 'بانکدار: ' + dv + '\nتو: ' + v });
+                  });
+                  show(true, res);
+              };
+              onAct = function (i, v) {
+                  if (st[i] !== 'p')
+                      return;
+                  if (v === 'h') {
+                      H[i].push(d.pop());
+                      var x = bjv(H[i]);
+                      if (x > 21)
+                          st[i] = 'bust';
+                      else if (x === 21)
+                          st[i] = 's';
+                  }
+                  else
+                      st[i] = 's';
+                  upd(i);
+                  show(false);
+                  check();
+              };
+              ids().forEach(upd);
+              show(false);
+              check();
+          }
+          /* ---------- اونو ---------- */
+          var UE = { r: '🔴', y: '🟡', g: '🟢', b: '🔵', k: '⚫' }, UN = { r: 'قرمز', y: 'زرد', g: 'سبز', b: 'آبی', k: 'سیاه' }, USYM = { S: 'ایست', R: 'برعکس', D: '+۲', W: 'رنگ', F: '+۴' };
+          var uLab = function (c) { return USYM[c.v] || c.v; };
+          function uno() {
+              begin();
+              var order = ids().slice(0, 6), n = order.length;
+              var mk = function () { var d = []; ['r', 'y', 'g', 'b'].forEach(function (c) { d.push({ c: c, v: '0' }); for (var k = 0; k < 2; k++) {
+                  for (var v = 1; v <= 9; v++)
+                      d.push({ c: c, v: String(v) });
+                  ['S', 'R', 'D'].forEach(function (v) { return d.push({ c: c, v: v }); });
+              } }); for (var k = 0; k < 4; k++) {
+                  d.push({ c: 'k', v: 'W' });
+                  d.push({ c: 'k', v: 'F' });
+              } return shuffle(d); };
+              var deck = mk(), disc = [];
+              var H = {};
+              order.forEach(function (p) { H[p] = []; for (var k = 0; k < 7; k++)
+                  H[p].push(deck.pop()); });
+              var t0 = deck.pop();
+              while (t0.c === 'k') {
+                  deck.unshift(t0);
+                  t0 = deck.pop();
+              }
+              disc = [t0];
+              var color = t0.c, dir = 1, turn = Math.random() * n | 0, drew = false, pend = null, over = false;
+              var top = function () { return disc[disc.length - 1]; };
+              var can = function (c) { return c.c === 'k' || c.c === color || c.v === top().v; };
+              var draw = function (p, k) { for (var j = 0; j < k; j++) {
+                  if (!deck.length) {
+                      var t = disc.pop();
+                      deck = shuffle(disc);
+                      disc = [t];
+                  }
+                  if (deck.length)
+                      H[p].push(deck.pop());
+              } };
+              var adv = function (skip) {
+                  if (skip === void 0) { skip = 0; }
+                  turn = ((turn + dir * (1 + skip)) % n + n) % n;
+                  drew = false;
+              };
+              var txt = function (p) { return H[p].map(function (c) { return UE[c.c] + uLab(c); }).join(' '); };
+              var view = function () {
+                  ids().forEach(function (p) {
+                      var k = order.indexOf(p);
+                      if (k < 0)
+                          return sendTo(p, { title: 'تماشاگر', text: 'این دست را تماشا کن.' });
+                      if (over)
+                          return;
+                      if (k !== turn)
+                          sendTo(p, { title: 'نوبت ' + players[order[turn]].name, text: 'روی میز: ' + UE[color] + uLab(top()) + ' (' + UN[color] + ')', cards: H[p].map(function (c) { return ({ uc: ucObj(c) }); }) });
+                      else if (pend)
+                          sendTo(p, { title: 'رنگ را انتخاب کن', buttons: ['r', 'y', 'g', 'b'].map(function (c, j) { return ({ id: c, label: UE[c], cls: COL[j] }); }) });
+                      else
+                          sendTo(p, { title: 'نوبت توست', text: 'روی میز: ' + UE[color] + uLab(top()) + ' (' + UN[color] + ')', buttons: H[p].map(function (c, j) { return ({ id: String(j), label: uLab(c), uc: ucObj(c), cls: can(c) ? '' : 'dim' }); }).concat([{ id: 'd', label: drew ? 'رد شو' : 'کارت بکش', cls: 'pri' }]) });
+                  });
+                  page('اونو', '<div class="felt"><div>' + ucBack + ' ' + uCard(top()) + '</div><p>رنگ فعلی: <span class="chip c-' + color + '">' + UN[color] + '</span> — جهت ' + (dir > 0 ? 'ساعتگرد' : 'پادساعتگرد') + '</p><div>' + order.map(function (p, k) { return '<div class="pblk' + (k === turn ? ' on' : '') + '"><div class="who"><span class="tg">' + nm(p) + '</span>' + (H[p].length === 1 ? '<span class="tg st">UNO!</span>' : '') + '</div>' + miniBacks(H[p].length) + '<div><span class="tg">' + N(H[p].length) + ' کارت</span></div></div>'; }).join('') + '</div></div>');
+              };
+              var win = function (p) {
+                  over = true;
+                  onAct = null;
+                  players[p].score += 1;
+                  sendAll({ title: 'برنده: ' + players[p].name, text: 'بازی تمام شد.' });
+                  page('اونو', "<p class=\"who\">\u0628\u0631\u0646\u062F\u0647: ".concat(nm(p), "</p>"), { again: uno }, '<button class="pri" data-a="again">دست بعد</button>');
+              };
+              var done = function (c) {
+                  if (!H[order[turn]].length)
+                      return win(order[turn]);
+                  var skip = 0;
+                  var nxt = function () { return order[((turn + dir) % n + n) % n]; };
+                  if (c.v === 'S')
+                      skip = 1;
+                  else if (c.v === 'R') {
+                      dir = -dir;
+                      if (n === 2)
+                          skip = 1;
+                  }
+                  else if (c.v === 'D') {
+                      draw(nxt(), 2);
+                      skip = 1;
+                  }
+                  else if (c.v === 'F') {
+                      draw(nxt(), 4);
+                      skip = 1;
+                  }
+                  adv(skip);
+                  view();
+              };
+              onAct = function (p, v) {
+                  if (over || order[turn] !== p)
+                      return;
+                  if (pend) {
+                      if (v.length === 1 && 'rygb'.includes(v)) {
+                          color = v;
+                          var c_1 = pend;
+                          pend = null;
+                          done(c_1);
+                      }
+                      return;
+                  }
+                  if (v === 'd') {
+                      if (drew)
+                          adv();
+                      else {
+                          draw(p, 1);
+                          drew = true;
+                          if (!can(H[p][H[p].length - 1]))
+                              adv();
+                      }
+                      view();
+                      return;
+                  }
+                  var j = +v, c = H[p][j];
+                  if (!c || !can(c)) {
+                      view();
+                      return;
+                  }
+                  H[p].splice(j, 1);
+                  disc.push(c);
+                  if (c.c === 'k') {
+                      pend = c;
+                      view();
+                      return;
+                  }
+                  color = c.c;
+                  done(c);
+              };
+              view();
+          }
+          /* ---------- حکم ---------- */
+          function hokm() {
+              begin();
+              var P = ids().slice(0, 4);
+              var val = function (c) { return c.r === 1 ? 14 : c.r; }, SU = '♠♥♦♣', tm = function (p) { return P.indexOf(p) % 2; };
+              var hk = Math.random() * 4 | 0, trump = null, H = {}, tricks = [0, 0], played = [], ti = 0, led = null, phase = 'trump', over = false;
+              var total = [0, 0];
+              var deal = function () { var d = cardsDeck(); P.forEach(function (p, k) { return H[p] = d.slice(k * 13, k * 13 + 13).sort(function (a, b) { return SU.indexOf(a.s) - SU.indexOf(b.s) || val(b) - val(a); }); }); };
+              var legal = function (p, c) { return !played.length || !H[p].some(function (x) { return x.s === led; }) || c.s === led; };
+              var seat = function (k) { var p = P[k]; return "<div class=\"seat".concat(phase === 'play' && ti === k ? ' on' : '', "\"><b>").concat(nm(p), "</b>").concat(k === hk ? ' (حاکم)' : '', "<br>").concat(played.filter(function (x) { return x.p === p; }).map(function (x) { return cHtml(x.c); }).join('') || '&nbsp;', "</div>"); };
+              var view = function () {
+                  ids().forEach(function (p) {
+                      var k = P.indexOf(p);
+                      if (k < 0)
+                          return sendTo(p, { title: 'تماشاگر', text: 'این بازی چهار نفره است.' });
+                      if (over)
+                          return;
+                      if (phase === 'trump') {
+                          if (k === hk)
+                              sendTo(p, { title: 'حاکم هستی 👑', text: 'پنج کارت اولت را ببین و خال حکم را انتخاب کن.', cards: H[p].slice(0, 5).map(function (c) { return ({ pc: pcObj(c) }); }), buttons: SU.split('').map(function (s) { return ({ id: s, label: s, cls: '♥♦'.includes(s) ? 's-red' : 's-blk' }); }) });
+                          else
+                              sendTo(p, { title: 'منتظر حاکم', text: players[P[hk]].name + ' حکم را انتخاب می‌کند.' });
+                      }
+                      else if (ti < 0)
+                          sendTo(p, { title: 'دست تمام شد', text: 'حکم: ' + trump });
+                      else if (ti === k)
+                          sendTo(p, { title: 'نوبت توست', text: 'حکم: ' + trump, buttons: H[p].map(function (c, j) { return ({ id: String(j), label: cTxt(c), pc: pcObj(c), cls: legal(p, c) ? '' : 'dim' }); }) });
+                      else
+                          sendTo(p, { title: 'نوبت ' + players[P[ti]].name, text: 'حکم: ' + trump, cards: H[p].map(function (c) { return ({ pc: pcObj(c) }); }) });
+                  });
+                  page('حکم', '<div class="felt"><p><span class="trump' + (trump && '♥♦'.includes(trump) ? ' red' : '') + '">' + (trump || '؟') + '</span> <span class="tg">دست‌ها:</span><span class="tg">تیم اول ' + N(tricks[0]) + '</span><span class="tg">تیم دوم ' + N(tricks[1]) + '</span></p><table class="t4"><tr><td></td><td>' + seat(2) + '</td><td></td></tr><tr><td>' + seat(1) + '</td><td class="who">میز</td><td>' + seat(3) + '</td></tr><tr><td></td><td>' + seat(0) + '</td><td></td></tr></table></div><p class="hint">تیم اول: ' + nm(P[0]) + ' و ' + nm(P[2]) + ' — تیم دوم: ' + nm(P[1]) + ' و ' + nm(P[3]) + '</p>');
+              };
+              var endHand = function (t) {
+                  over = true;
+                  onAct = null;
+                  P.forEach(function (p) { if (tm(p) === t && players[p])
+                      players[p].score += 1; });
+                  total[t]++;
+                  if (tm(P[hk]) !== t)
+                      hk = (hk + 1) % 4;
+                  sendAll({ title: 'تیم ' + (t + 1) + ' برد', text: 'دست تمام شد.' });
+                  page('حکم', "<p class=\"who\">\u062A\u06CC\u0645 ".concat(t + 1, " \u0628\u0631\u062F: ").concat(nm(P[t]), " \u0648 ").concat(nm(P[t + 2]), "</p><p>\u062F\u0633\u062A\u200C\u0647\u0627 ").concat(tricks[0], " \u0628\u0647 ").concat(tricks[1], "</p>"), { again: start }, '<button class="pri" data-a="again">دست بعد</button>');
+              };
+              var start = function () { begin(); deal(); trump = null; tricks = [0, 0]; played = []; phase = 'trump'; over = false; ti = hk; led = null; setup(); view(); };
+              var setup = function () {
+                  onAct = function (p, v) {
+                      if (over)
+                          return;
+                      var k = P.indexOf(p);
+                      if (k < 0)
+                          return;
+                      if (phase === 'trump') {
+                          if (k === hk && v.length === 1 && SU.includes(v)) {
+                              trump = v;
+                              phase = 'play';
+                              ti = hk;
+                              view();
+                          }
+                          return;
+                      }
+                      if (k !== ti)
+                          return;
+                      var c = H[p][+v];
+                      if (!c || !legal(p, c)) {
+                          view();
+                          return;
+                      }
+                      if (!played.length)
+                          led = c.s;
+                      H[p].splice(+v, 1);
+                      played.push({ p: p, c: c });
+                      if (played.length < 4) {
+                          ti = (ti + 1) % 4;
+                          view();
+                          return;
+                      }
+                      var tr = played.filter(function (x) { return x.c.s === trump; }), pool = tr.length ? tr : played.filter(function (x) { return x.c.s === led; });
+                      var w = pool.reduce(function (a, b) { return val(b.c) > val(a.c) ? b : a; }).p;
+                      tricks[tm(w)]++;
+                      ti = -1;
+                      view();
+                      var winT = tricks[0] >= 7 ? 0 : tricks[1] >= 7 ? 1 : -1;
+                      later(function () { played = []; led = null; ti = P.indexOf(w); if (winT >= 0)
+                          endHand(winT);
+                      else
+                          view(); }, 1800);
+                  };
+              };
+              start();
+          }
+          /* ---------- دو نفره‌ها ---------- */
+          function ttt(flip) {
+              begin();
+              var P = ids().slice(0, 2);
+              if (flip)
+                  P.reverse();
+              var B = Array(9).fill(''), t = 0, over = false, msg = '';
+              var L = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]];
+              var view = function () {
+                  ids().forEach(function (i) {
+                      var k = P.indexOf(i);
+                      if (k < 0)
+                          return sendTo(i, { title: 'تماشاگر', text: 'این بازی دو نفره است.' });
+                      if (over)
+                          return sendTo(i, { title: 'تمام شد', text: msg });
+                      sendTo(i, k === t ? { title: 'نوبت توست (' + (k ? 'O' : 'X') + ')', buttons: B.map(function (c, j) { return ({ id: String(j), label: c || '·' }); }), cols: 3 } : { title: 'نوبت حریف', text: 'صبر کن…' });
+                  });
+                  page('دوز', "<p class=\"who\">".concat(nm(P[0]), " (X) \u2014 ").concat(nm(P[1]), " (O)</p><table class=\"bd\">").concat([0, 3, 6].map(function (r) { return "<tr>".concat([0, 1, 2].map(function (c) { return "<td class=\"mk\">".concat(B[r + c] || '&nbsp;', "</td>"); }).join(''), "</tr>"); }).join(''), "</table><p>").concat(over ? msg : 'نوبت ' + nm(P[t]), "</p>"), { again: function () { return ttt(!flip); } }, over ? '<button class="pri" data-a="again">بازی بعد</button>' : '');
+              };
+              onAct = function (i, v) {
+                  if (over || i !== P[t])
+                      return;
+                  if (!(+v >= 0 && +v < 9) || B[+v] !== '') {
+                      view();
+                      return;
+                  }
+                  B[+v] = t ? 'O' : 'X';
+                  if (L.some(function (l) { return B[l[0]] && B[l[0]] === B[l[1]] && B[l[1]] === B[l[2]]; })) {
+                      over = true;
+                      players[i].score += 1;
+                      msg = 'برنده: ' + players[i].name;
+                  }
+                  else if (B.every(function (x) { return x; })) {
+                      over = true;
+                      msg = 'مساوی شد';
+                  }
+                  else
+                      t = 1 - t;
+                  view();
+              };
+              view();
+          }
+          function connect4(flip) {
+              begin();
+              var P = ids().slice(0, 2);
+              if (flip)
+                  P.reverse();
+              var B = Array.from({ length: 6 }, function () { return Array(7).fill(''); });
+              var t = 0, over = false, msg = '';
+              var four = function (r, c, m) { return [[0, 1], [1, 0], [1, 1], [1, -1]].some(function (_a) {
+                  var dr = _a[0], dc = _a[1];
+                  var n = 1;
+                  for (var _i = 0, _b = [1, -1]; _i < _b.length; _i++) {
+                      var s = _b[_i];
+                      var x = r + dr * s, y = c + dc * s;
+                      while (x >= 0 && x < 6 && y >= 0 && y < 7 && B[x][y] === m) {
+                          n++;
+                          x += dr * s;
+                          y += dc * s;
+                      }
+                  }
+                  return n >= 4;
+              }); };
+              var view = function () {
+                  ids().forEach(function (i) {
+                      var k = P.indexOf(i);
+                      if (k < 0)
+                          return sendTo(i, { title: 'تماشاگر', text: 'این بازی دو نفره است.' });
+                      if (over)
+                          return sendTo(i, { title: 'تمام شد', text: msg });
+                      sendTo(i, k === t ? { title: 'نوبت توست', text: 'ستون را انتخاب کن.', buttons: [1, 2, 3, 4, 5, 6, 7].map(function (x, j) { return ({ id: String(j), label: String(x), cls: k ? 'c-y' : 'c-r' }); }), cols: 7 } : { title: 'نوبت حریف', text: 'صبر کن…' });
+                  });
+                  page('چهار در یک ردیف', "<p class=\"who\">".concat(nm(P[0]), " (\u0642\u0631\u0645\u0632) \u2014 ").concat(nm(P[1]), " (\u0632\u0631\u062F)</p><table class=\"bd\">").concat(B.map(function (r) { return "<tr>".concat(r.map(function (m) { return "<td><div class=\"cf ".concat(m === 'R' ? 'c-r' : m === 'Y' ? 'c-y' : '', "\"></div></td>"); }).join(''), "</tr>"); }).join(''), "</table><p>").concat(over ? msg : 'نوبت ' + nm(P[t]), "</p>"), { again: function () { return connect4(!flip); } }, over ? '<button class="pri" data-a="again">بازی بعد</button>' : '');
+              };
+              onAct = function (i, v) {
+                  var c = +v;
+                  if (over || i !== P[t])
+                      return;
+                  if (!(c >= 0 && c < 7)) {
+                      view();
+                      return;
+                  }
+                  var r = 5;
+                  while (r >= 0 && B[r][c])
+                      r--;
+                  if (r < 0) {
+                      view();
+                      return;
+                  }
+                  var m = t ? 'Y' : 'R';
+                  B[r][c] = m;
+                  if (four(r, c, m)) {
+                      over = true;
+                      players[i].score += 1;
+                      msg = 'برنده: ' + players[i].name;
+                  }
+                  else if (B[0].every(function (x) { return x; })) {
+                      over = true;
+                      msg = 'مساوی شد';
+                  }
+                  else
+                      t = 1 - t;
+                  view();
+              };
+              view();
+          }
+          /* ---------- فهرست بازی‌ها ---------- */
+          var GAMES = [
+              { id: 'hokm', cat: 'کارتی', name: 'حکم', desc: 'چهار نفره، دو تیم، حاکم و خال حکم.', min: 4, start: hokm },
+              { id: 'uno', cat: 'کارتی', name: 'اونو', desc: 'کارت‌هایت را زودتر از همه خالی کن.', min: 2, start: uno },
+              { id: 'bj', cat: 'کارتی', name: 'بلک‌جک (۲۱)', desc: 'به ۲۱ نزدیک شو، بانکدار را ببر.', min: 1, start: blackjack },
+              { id: 'fal', cat: 'ایرانی', name: 'فال حافظ', desc: 'نیت کن و فال بگیر.', min: 1, start: gFal },
+              { id: 'qiran', cat: 'ایرانی', name: 'کوییز ایران‌شناسی', desc: 'جغرافیا و فرهنگ ایران.', min: 1, start: function () { return quiz('کوییز ایران‌شناسی', Q_IRAN); } },
+              { id: 'qlit', cat: 'ایرانی', name: 'کوییز ادبیات', desc: 'شاعران و کتاب‌های ایرانی.', min: 1, start: function () { return quiz('کوییز ادبیات', Q_LIT); } },
+              { id: 'cmov', cat: 'ایرانی', name: 'فیلم و سریال ایرانی', desc: 'بدون گفتن اسم، توضیح بده.', min: 2, start: function () { return charade('فیلم و سریال ایرانی', W_MOV, 'بدون گفتن اسم فیلم یا سریال، با حرف و حرکت توضیح بده.'); } },
+              { id: 'esm', cat: 'مهمانی', name: 'اسم و فامیل', desc: 'با یک حرف، سریع و یکتا بنویس.', min: 2, start: gEsm },
+              { id: 'spy', cat: 'مهمانی', name: 'جاسوس', desc: 'مکان را بدون لو دادن حدس بزن.', min: 3, start: gSpy },
+              { id: 'who', cat: 'مهمانی', name: 'چه کسی بیشتر؟', desc: 'به بقیه رأی بده.', min: 3, start: whoMost },
+              { id: 'either', cat: 'مهمانی', name: 'یا این یا اون', desc: 'اکثریت امتیاز می‌گیرد.', min: 2, start: either },
+              { id: 'td', cat: 'مهمانی', name: 'جرئت یا حقیقت', desc: 'قرعه می‌افتد به یک نفر.', min: 2, start: truthDare },
+              { id: 'same', cat: 'مهمانی', name: 'همنظری', desc: 'همه یک چیز بنویسید.', min: 2, start: sameWord },
+              { id: 'cani', cat: 'مهمانی', name: 'پانتومیم حیوانات', desc: 'فقط با حرکت، بدون حرف.', min: 2, start: function () { return charade('پانتومیم حیوانات', W_ANIM, 'فقط با حرکت و بدون حرف زدن نشان بده.'); } },
+              { id: 'cjob', cat: 'مهمانی', name: 'پانتومیم شغل‌ها', desc: 'شغل‌ها را بازی کن.', min: 2, start: function () { return charade('پانتومیم شغل‌ها', W_JOB, 'فقط با حرکت و بدون حرف زدن نشان بده.'); } },
+              { id: 'cobj', cat: 'مهمانی', name: 'توصیف کن', desc: 'اشیا و غذاها را توضیح بده.', min: 2, start: function () { return charade('توصیف کن', W_OBJ, 'بدون گفتن اسم آن، توضیح بده.'); } },
+              { id: 'qgen', cat: 'کوییز', name: 'اطلاعات عمومی', desc: 'سؤال‌های متنوع.', min: 1, start: function () { return quiz('اطلاعات عمومی', Q_GEN); } },
+              { id: 'qsci', cat: 'کوییز', name: 'علمی', desc: 'فیزیک، شیمی و زیست.', min: 1, start: function () { return quiz('کوییز علمی', Q_SCI); } },
+              { id: 'qspo', cat: 'کوییز', name: 'ورزشی', desc: 'قانون و رکورد ورزش‌ها.', min: 1, start: function () { return quiz('کوییز ورزشی', Q_SPORT); } },
+              { id: 'qmath', cat: 'کوییز', name: 'ریاضی سریع', desc: 'جمع و ضرب با سرعت.', min: 1, start: function () { return quiz('ریاضی سریع', genMath); } },
+              { id: 'rps', cat: 'سرعتی و حافظه', name: 'سنگ کاغذ قیچی', desc: 'پنج دور با همه.', min: 2, start: rps },
+              { id: 'two', cat: 'سرعتی و حافظه', name: 'دو سوم میانگین', desc: 'عددی حدس بزن که برنده شود.', min: 2, start: twoThird },
+              { id: 'tap', cat: 'سرعتی و حافظه', name: 'تپ‌تپ', desc: 'در ۱۰ ثانیه بیشتر بزن.', min: 2, start: tapRace },
+              { id: 'simon', cat: 'سرعتی و حافظه', name: 'حافظه‌ی رنگ‌ها', desc: 'دنباله‌ی رنگ‌ها را تکرار کن.', min: 1, start: simon },
+              { id: 'ttt', cat: 'دو نفره', name: 'دوز', desc: 'X و O.', min: 2, start: function () { return ttt(false); } },
+              { id: 'c4', cat: 'دو نفره', name: 'چهار در یک ردیف', desc: 'چهار مهره‌ی هم‌رنگ را ردیف کن.', min: 2, start: function () { return connect4(false); } }
+          ];
+          startEngine();
+          </script>
+          </body>
+          </html>
+          E3
+          cat > app/src/main/assets/play.html <<'E4'
+          <!DOCTYPE html>
+          <html lang="fa" dir="rtl">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+          <title>دسته</title>
+          <style>
+          body{margin:0;background:#12122b;color:#fff;font-family:Tahoma,Arial,sans-serif;text-align:center;padding:14px;font-size:18px}
+          h2{color:#ffd166;margin:12px 0}
+          h3{color:#06d6a0;margin:16px 0 4px;font-size:17px}
+          p{font-size:19px;line-height:1.9;margin:6px 0}
+          .tx{background:#1f1f4d;border-radius:14px;padding:12px;font-size:21px;line-height:1.9;margin:8px 0}
+          input{width:100%;box-sizing:border-box;font-size:22px;padding:14px;border-radius:12px;border:0;margin:8px 0;text-align:center}
+          button{display:block;width:100%;font-size:21px;padding:16px 6px;margin:8px 0;border:0;border-radius:16px;background:#6c63ff;color:#fff;font-family:inherit}
+          .grid{display:grid;grid-gap:8px}
+          .grid button{margin:0;padding:16px 2px}
+          button.pri{background:#06d6a0;color:#052a26;font-weight:bold}
+          button.alt{background:#ffd166;color:#3a2800}
+          button.g{background:#3a3a5c;font-size:17px;padding:12px}
+          button.c-r{background:#d9394a}button.c-y{background:#f4b942;color:#3a2800}button.c-g{background:#2fa66a}button.c-b{background:#2f6fdb}button.c-k{background:#222}
+          button.s-red{background:#f7f0df;color:#c42032}button.s-blk{background:#f7f0df;color:#111}
+          button.dim{opacity:.4}
+          button.tap{padding:70px 0;font-size:40px}
+          .hand{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;margin:8px 0}
+          .pcd{position:relative;display:inline-block;width:56px;height:82px;border-radius:9px;background:#fff;color:#111;box-shadow:0 2px 6px rgba(0,0,0,.5);direction:ltr;font-family:Arial,sans-serif;padding:0;margin:0;border:0;overflow:hidden}
+          .pcd.red{color:#c42032}
+          .pcd i{position:absolute;top:3px;left:5px;font-style:normal;font-size:17px;font-weight:bold;line-height:1}
+          .pcd u{position:absolute;top:21px;left:5px;text-decoration:none;font-size:14px;line-height:1}
+          .pcd b{position:absolute;left:0;right:0;top:28px;text-align:center;font-size:32px;line-height:1.2;font-weight:normal}
+          .pcd em{position:absolute;bottom:3px;right:5px;font-style:normal;font-size:17px;font-weight:bold;line-height:1;transform:rotate(180deg)}
+          .ucd{position:relative;display:inline-block;width:60px;height:88px;border-radius:10px;border:3px solid #fff;color:#fff;font-weight:bold;box-shadow:0 2px 6px rgba(0,0,0,.5);padding:0;margin:0;font-family:Tahoma,Arial,sans-serif;overflow:hidden}
+          .ucd i{position:absolute;top:2px;left:5px;font-style:normal;font-size:13px;line-height:1.2}
+          .ucd em{position:absolute;bottom:2px;right:5px;font-style:normal;font-size:13px;line-height:1.2}
+          .ucd .ov{position:absolute;left:7px;right:7px;top:14px;bottom:14px;background:#fff;border-radius:50%;transform:rotate(-25deg)}
+          .ucd b{position:absolute;left:0;right:0;top:26px;text-align:center;font-size:28px;line-height:1.1;z-index:2}
+          .ucd.sm b{font-size:15px;top:34px}
+          .ucd.c-r{background:#d9394a}.ucd.c-r b{color:#d9394a}
+          .ucd.c-y{background:#f4b942}.ucd.c-y b{color:#d89a1c}.ucd.c-y i,.ucd.c-y em{color:#3a2800}
+          .ucd.c-g{background:#2fa66a}.ucd.c-g b{color:#2fa66a}
+          .ucd.c-b{background:#2f6fdb}.ucd.c-b b{color:#2f6fdb}
+          .ucd.c-k{background:#222}.ucd.c-k b{color:#fff;text-shadow:0 0 4px #000}
+          .ucd.c-k .ov{background:linear-gradient(90deg,#d9394a 25%,#f4b942 25%,#f4b942 50%,#2fa66a 50%,#2fa66a 75%,#2f6fdb 75%)}
+          button.pcd.dim,button.ucd.dim{opacity:.38}
+
+          </style>
+          </head>
+          <body>
+          <div id="a"></div>
+          <script>
+          var room = null, pid = null, lastN = null, inflight = 0, polling = false;
+          try {
+            var sv = JSON.parse(localStorage.getItem('pg') || 'null');
+            if (sv) { room = sv.room; pid = sv.pid; }
+          } catch (e) {}
+
+          function $(h) { document.getElementById('a').innerHTML = h; }
+          function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+          function X(m, u, b, cb) {
+            var x = new XMLHttpRequest();
+            x.open(m, u, true);
+            x.onreadystatechange = function () {
+              if (x.readyState == 4) {
+                var r = null;
+                try { r = JSON.parse(x.responseText); } catch (e) {}
+                if (cb) cb(r);
+              }
+            };
+            x.send(b ? JSON.stringify(b) : null);
+          }
+
+          function joinScreen(msg) {
+            $('<h2>ورود به بازی</h2><p>' + esc(msg || 'کد اتاق را از روی تلویزیون بزن') + '</p>' +
+              '<input id="c" type="tel" placeholder="کد اتاق"><input id="n" placeholder="اسمت">' +
+              '<button id="go">ورود</button>');
+            document.getElementById('go').onclick = join;
+          }
+
+          function join() {
+            var c = document.getElementById('c').value.trim();
+            var n = document.getElementById('n').value.trim();
+            X('POST', '/api/join', { room: c, name: n }, function (r) {
+              if (r && r.pid) {
+                room = c; pid = r.pid; lastN = null;
+                try { localStorage.setItem('pg', JSON.stringify({ room: room, pid: pid })); } catch (e) {}
+                tick();
+              } else {
+                joinScreen(r && r.err == 'room' ? 'کد اتاق اشتباه است' : (r && r.err == 'full' ? 'اتاق پر است' : 'خطا، دوباره امتحان کن'));
+              }
+            });
+          }
+
+          function tick() {
+            if (polling) return;
+            polling = true;
+            (function loop() {
+              if (!room) { polling = false; return; }
+              X('GET', '/api/p/poll?room=' + room + '&pid=' + pid, null, function (r) {
+                if (r && r.err) {
+                  try { localStorage.removeItem('pg'); } catch (e) {}
+                  room = pid = null; polling = false;
+                  joinScreen('اتاق بسته شد، دوباره وارد شو');
+                  return;
+                }
+                if (r && r.view && r.view.n !== lastN) { lastN = r.view.n; draw(r.view); }
+                setTimeout(loop, 350);
+              });
+            })();
+          }
+
+          function cardEl(o, tag, id, cls) {
+            var at = (tag == 'button') ? ' data-id="' + esc(id) + '"' : '';
+            if (o.pc) {
+              var red = (o.pc.s == '♥' || o.pc.s == '♦');
+              return '<' + tag + at + ' class="pcd' + (red ? ' red' : '') + (cls ? ' ' + cls : '') + '"><i>' + esc(o.pc.r) + '</i><u>' + o.pc.s + '</u><b>' + o.pc.s + '</b><em>' + esc(o.pc.r) + '</em></' + tag + '>';
+            }
+            var v = esc(o.uc.v);
+            return '<' + tag + at + ' class="ucd c-' + esc(o.uc.c) + (v.length > 2 ? ' sm' : '') + (cls ? ' ' + cls : '') + '"><i>' + v + '</i><span class="ov"></span><b>' + v + '</b><em>' + v + '</em></' + tag + '>';
+          }
+
+          function draw(v) {
+            var h = '<h2>' + esc(v.title || '') + '</h2>', i, b, bt = v.buttons || [];
+            if (v.text) h += '<div class="tx">' + esc(v.text).replace(/\n/g, '<br>') + '</div>';
+            if (v.cards && v.cards.length) {
+              h += '<div class="hand">';
+              for (i = 0; i < v.cards.length; i++) h += cardEl(v.cards[i], 'span');
+              h += '</div>';
+            }
+            var grid = v.cols ? ' class="grid" style="grid-template-columns:repeat(' + v.cols + ',1fr)"' : '';
+            var open = false, kind = '';
+            for (i = 0; i < bt.length; i++) {
+              b = bt[i];
+              if (b.h !== undefined) {
+                if (open) { h += '</div>'; open = false; }
+                h += '<h3>' + esc(b.h) + '</h3>';
+                continue;
+              }
+              var k = (b.pc || b.uc) ? 'c' : 'g';
+              if (open && kind != k) { h += '</div>'; open = false; }
+              if (!open) { h += (k == 'c') ? '<div class="hand">' : '<div' + grid + '>'; open = true; kind = k; }
+              if (k == 'c') h += cardEl(b, 'button', b.id, b.cls);
+              else h += '<button class="' + esc(b.cls || '') + '" data-id="' + esc(b.id) + '">' + esc(b.label) + '</button>';
+            }
+            if (open) h += '</div>';
+            if (v.input) h += '<input id="in" placeholder="' + esc(v.input.ph || '') + '" autocomplete="off"><button class="pri" id="sb">' + esc(v.input.btn || 'ثبت') + '</button>';
+            $(h);
+            var bs = document.getElementsByTagName('button');
+            for (i = 0; i < bs.length; i++) {
+              if (bs[i].id == 'sb') continue;
+              bs[i].onclick = function () { act(this.getAttribute('data-id'), v.keep); };
+            }
+            var sb = document.getElementById('sb');
+            if (sb) {
+              var inp = document.getElementById('in');
+              sb.onclick = function () { act(inp.value, false); };
+              inp.onkeydown = function (e) { if (e.keyCode == 13) act(inp.value, false); };
+            }
+          }
+
+          function act(val, keep) {
+            if (keep) { if (inflight >= 3) return; }
+            else $('<h2>ثبت شد</h2><div class="tx">منتظر بقیه…</div>');
+            if (navigator.vibrate) navigator.vibrate(25);
+            inflight++;
+            X('POST', '/api/p/act', { room: room, pid: pid, type: 'btn', data: { v: val } }, function () { inflight--; });
+          }
+
+          if (room && pid) tick(); else joinScreen();
+          </script>
+          </body>
+          </html>
+          E4
+          cat > app/src/main/AndroidManifest.xml <<'E5'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+            <application
+              android:icon="@mipmap/ic_launcher"
+                android:label="بازی‌خانه"
+                android:usesCleartextTraffic="true"
+                android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+              <activity
+                  android:name=".MainActivity"
+                  android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          E5
+          mkdir -p app/src/main/res/drawable-nodpi app/src/main/res/values app/src/main/res/mipmap-anydpi-v26 app/src/main/res/mipmap-mdpi app/src/main/res/mipmap-hdpi app/src/main/res/mipmap-xhdpi app/src/main/res/mipmap-xxhdpi app/src/main/res/mipmap-xxxhdpi
+          base64 -d > app/src/main/res/drawable-nodpi/ic_fg.png <<'E6'
+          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
+          E6
+          base64 -d > app/src/main/res/mipmap-mdpi/ic_launcher.png <<'E7'
+          iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAkFBMVEUmL1YkoZ2b4dRZU2nT3tOd
+          mqTcT1zinZ0hUWwfH0qNcErWKT3XLUDxybZvbof1tzdj0L30ynZLPknkfoIhcYBRk5mqhUcaGkr2
+          8N779uT07NwoxbIAAADZOUoPDUIWvaobwq7yuELS8u4aGkkaGkwAAH8q0bmy6uP+w0Hx2s1IzLtb
+          0sNz18oAAFUaGkshaXtR+klOAAAAMHRSTlP///////////8Y//////////////////7/////AP//
+          /////zGZAv////////8Dz//unIudAAAClUlEQVR42pWW25aqMAyGW0DAs87svWsPUAZUPDDj+7/d
+          TlKUk86SXLi8yNckf9IUZow5GFPsf8Sv9rMvyNEwY77NdC/esP0UXAH4NoV40wpwZof3/ZE4sMNU
+          jLDpgZl38v+Y+czVYdg7Cc1Op9OX75JiLwKkafr475++0CjGnj3VP/UnE0wCISb+EXCaUT/Y0Fmw
+          +G8gpVRBTc1agOgDLP7DdebJKFRSOmo1WxPw0QfwaM71UWc2kGFylgqMqO16va4DtIA45hrMWn31
+          FDhLtQNz0HK79UUXYO5oe6nKPAgkOJF/bRClD/CjxqPzvKwu1gPvtj/EkX7aAZjWWZXn3hVT0oHc
+          9U2xbgTISOfXzGZYhlbSJd+4y4D1U9IcAHLPLuhPmu5qSsmJ6AGxtp5nHVCRRlGksHYqHoB0oFJ2
+          zbUDoGYZhIt5CK1YnpFQD5GaPmARF0egquEiSeafyzBJIorH+kB6O9qyzgkdwDNJ6GexxIBiEAGK
+          qErralY7Sb5kCwjRlNAaDa4v+b0EJaP5HZgjsHoGHG1eZQ6AYcAiKECIYvnDlBphA2rDuT4fpWrV
+          3ALuwl7q3kaoUxhJSlA8AWphs0091/JznkDvYArbNbcAJ2zmSqCkwuW9z6tnAEwsCJvpGthJhXfO
+          /fWfpkQ5uVGtr43qj2ofAGGvurkL6j7bE/EcIGE3nbu569fcAVDYoOoCKNPjeg72EgkbYPLqkQ6u
+          A/YiJRK2pFGStJQUNjxqjWo/AqwCXZaV1hvPy2mFQTOiTgm9VclxkeEAWn6L/Ul0Jsh/GUHcjhr2
+          Gecxg8UJC5/5K1jI3eXbXfc3zm/s1Tvh1v1+uO5/fXtZIUZZ8d6j2AQw45/d0Q/76E+H8R8nIz9/
+          /gMw/9PUyStfLAAAAABJRU5ErkJggg==
+          E7
+          base64 -d > app/src/main/res/mipmap-hdpi/ic_launcher.png <<'E8'
+          iVBORw0KGgoAAAANSUhEUgAAAEgAAABICAMAAABiM0N1AAAAkFBMVEXb4Ncfq6EkK1Sd4dUeU23o
+          pKHeWmWgnaZTT2go0LjWJzshdoJycIcAAH8aGksbG0ubeUbsx7fXLEDXpURRz8D0tz0AAD9fz72A
+          fpGyiUbkfYGkfT++wr/1y3YaGkr28N4oxbH69+j07dwAAADYOEkawKzzuEMQDUIAAFUbG0lp1cYW
+          FkwbG0sbG0z+w0FIzLrNcWu9AAAAMHRSTlP/////////////////Amar////////BP/////////+
+          /////wD/////Ay3/FJjP//+wNBbbAAADwklEQVR42q2Ya3fiIBCGJ+Ra63qp3dp2d0kgpl6i9f//
+          ux0gCCQkWs18sD2ek8d3Ju/AAJQqdmVZz+Yn+oM4zWe1fFAGyM9fZbk/0jviuJcPa9CurO/CSFSt
+          RIHk7E/07jjtJQkkhz4UkgSY4oMcQfqFoF19ehR0qnclvJVH+nAcyze4N7Fs8bHIrOTgPkFk9S1i
+          YSRBfSfnS4Qh1TC7/th22/5moThI0tnNYH4VQ6bTjLi01ZcGaUlzuPbuScoZyyFNLRgxoA/tABjS
+          QkkUrJkODmkjjXQV0X4QiZ6DoiiAszhZMs65odE/nRr5QVJKUDwh58wZTCYJ43nOuabBUnNWdADU
+          SJFRHVBEsokFSEZDW/4W8b0iPSBLiqBUVREyjumw3AlE8X8oaGE4LogYKUUVFOcQUE/O2UWPQeF3
+          nGVbv6LIlnIIRTFCLgXknUAMsHTrVUQCRwoLD0VwZnlv8B7QNhJ6LlLORVAVVcj4AGjqBz0jqHpV
+          UkRyAjsEyllGvalF4kmAc6EgMoANCALiBxHxJAvNi8PgTNfWVyLqB1FEBCGzMNVaZcbl2x6stQ0S
+          RUInv5rEmhIp06h/DU/YqEdR1M5NgUTXYujGvaA46UtNGAmrbRTJWiPnZSMiFraIofE51pr2gTpF
+          OqsHNioSBon4w5t8nRK5IMytOrNDZVqfG0EoKZng50SRXDu2m9YtkiyRBWpiEitQ1p9aK7eqKdGm
+          FYnku7V2QW0DcAniSQfUrXVLUWMABapU66OkiZvap1Tk1roFcgwgay2bsyUJJGg6BHKKpFvfGKB5
+          eb5at0GOAXTr2y9uIhzeaf0uiNhFstrqU5FeNvHFjnQQZOVWmWUWW0yVKTEN0qp1G2QZwF4dOVui
+          HInhvtb3KDIGcJZZzhI0tLUotezYBVkGsJdZrHdsYzq17m7ZgdQid31noUeX875l1gvSBrjYUZMG
+          llkvSBvgypaWXVWkcxsCdVrfB9IGuOxE/i2NXlfUGKDIb931+0CNAfoUiQ2p0/r+ia0pkhixfGLU
+          ZHRDatoAQYi/zVqbtTCm2CvJLSBlABDjDcjhUw6Ol54TrRLTW0Ayt2a8KdZhqGhcjaEgQd1a+0Bq
+          UCrUeFPhuLU+hH9BTdkoKfaWyKsosgebpyIIIkJJNk2VNIyU3gbC3PQeiZDInJFI9p4CwLvvGe+h
+          JgqeLlK27RNX+yt9qPEes3DgNlJuinn/wW/7ozPl7L6jaDdqGOO0Lg/Hj99DNMf18S4QxrrSGO+S
+          ZbRrn/Euosa7Ghvvsm6M68P/JsNWPCT61sEAAAAASUVORK5CYII=
+          E8
+          base64 -d > app/src/main/res/mipmap-xhdpi/ic_launcher.png <<'E9'
+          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
+          QmCC
+          E9
+          base64 -d > app/src/main/res/mipmap-xxhdpi/ic_launcher.png <<'E10'
+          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
+          gg==
+          E10
+          base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png <<'E11'
+          iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAAAkFBMVEUiKVOg4tcjpJ7a29Dnn50f
+          Vm/eW2ajoKhXUWYaGksaGksGBj0cHEtzcojsyrEhd4NX0cKSckb0tjnTokSzikVj0L70x23kfYFB
+          O1eBfpBou7QaGkr28N4nxLEAAADYOEn7+vDzuEL07dwawKwQDUJw1sgAAFXWKj1JzLsbG0so0Lj+
+          w0HU8+/XLUAAAH8bG0nwFvycAAAAMHRSTlP1//////////9drgQn///////////////////+//8A
+          /////////wP//5L/////AhUjU09iAAAK/UlEQVR42t2daXOjuhKGZYMxXrM4kznn4oUIbzjB/v//
+          7koY2yC0dAtw4PSHqZqZpKofdferRhKCrNU22bM/9tNRPCYkeLoRMo5H09SFicZJovqPM/+tyyj+
+          BdcLGPHowsfyjAQ477n346AVNuYM+zMGgLk/jYMWWTxNnQICTNrm/g1hAo3ApXXupwgXUARYoEZB
+          S20kySNSSp/LOGitjS+lNBIAzu0d/lsQzjqA1vtfJhAiEAett1gTgTanf6EQ5ADnCwk6YeRylgGc
+          1+OgIzbO1QF56H8cdMbix3xA7vrfIf85waQIsG+/fopqui9GYBp0zKaFCOzP464BjM/7B0DnEiiX
+          ROQ6AwQdtOtsQLqmoKKWEj6Dta+Cif/2sVgsPt58oqvjcwqwb90UTN4W39/fX19f/M83op6Q99cU
+          alsA/AV3/mYMQSelpH1z8Fve/RThg6jnYxaBlknQh+g/I1goCFhjTSYtmwPeyv7zGKjmgglpWQn7
+          Mv8ZwZuqjEm7MogsvhRGFDlE2pVBigAoQzBiAK3SoIUKQBGCmBVxow/CW2aIH/9H6f7Xty9NuQlp
+          cBbbBv6MGesGoBS+OgCKHJqS5kqAzJwwNccdzgiI4k0DIFfSUWMAW5+5v6TcrhTDoTkUH2qAr4UC
+          oKlZYBaGlC5T4xBLDkGdoT6h8ABNbN9tAzJ4+R8b/WXe7qHQUeABSP0AZNDvr0634U9HPw+hTSh8
+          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
+          SUVORK5CYII=
+          E11
+          cat > app/src/main/res/values/colors.xml <<'E12'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources><color name="ic_bg">#1B1B4B</color></resources>
+          E12
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'E13'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@color/ic_bg"/>
+            <foreground android:drawable="@drawable/ic_fg"/>
+          </adaptive-icon>
+          E13
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "PartyGames"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.3.2' apply false }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.partygames'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.partygames'
+              minSdk 21
+              targetSdk 34
+              versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+              versionName '1.0.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '0')
+            }
+            signingConfigs {
+              release {
+                def ksPath = System.getenv('KS_PATH')
+                if (ksPath) {
+                  storeFile file(ksPath)
+                  storeType 'pkcs12'
+                  storePassword System.getenv('KS_PASS')
+                  keyAlias System.getenv('KS_ALIAS')
+                  keyPassword System.getenv('KS_PASS')
+                }
+              }
+            }
+            buildTypes {
+              release {
+                minifyEnabled false
+                if (System.getenv('KS_PATH')) { signingConfig signingConfigs.release }
+              }
+            }
+            lint {
+              checkReleaseBuilds false
+              abortOnError false
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+          }
+          EOF
+      - name: Prepare signing key
+        id: key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/release.p12"
+            echo "KS_PATH=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
+            echo "signed=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=no" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets are not set. Building a debug APK (not for publishing)."
+          fi
+      - name: Build signed release
+        if: steps.key.outputs.signed == 'yes'
+        env:
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: gradle assembleRelease bundleRelease --no-daemon
+      - name: Build debug
+        if: steps.key.outputs.signed != 'yes'
+        run: gradle assembleDebug --no-daemon
+      - name: Collect files
+        run: |
+          mkdir out
+          if [ "${{ steps.key.outputs.signed }}" = "yes" ]; then
+            APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+            APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner
+            "$APKSIGNER" verify --verbose --print-certs "$APK" | head -8
+            cp "$APK" out/Playroom.apk
+            cp app/build/outputs/bundle/release/app-release.aab out/Playroom.aab
+          else
+            cp app/build/outputs/apk/debug/app-debug.apk out/Playroom-debug.apk
+          fi
+          ls -la out
+      - name: Remove old files from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete-asset latest app-debug.apk --yes --repo "$GITHUB_REPOSITORY" || true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          files: out/*
